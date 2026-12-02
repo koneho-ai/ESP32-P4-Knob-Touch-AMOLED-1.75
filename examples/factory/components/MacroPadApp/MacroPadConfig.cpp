@@ -205,7 +205,12 @@ bool parse_action(const cJSON *obj, MacroPadAction &action)
 
 void macropad_config_defaults(MacroPadConfig &config)
 {
-    config = MacroPadConfig{};
+    // NOTE: MacroPadConfig is ~14 KB and the main task stack is 3584 bytes.
+    // Never build a value-initialized temporary on the stack here
+    // (config = MacroPadConfig{} overflowed it and panic-looped the board).
+    // Copy from a single static zeroed instance instead.
+    static const MacroPadConfig kZeroConfig{};
+    config = kZeroConfig;
     for (int i = 0; i < MacroPadConfig::kKeyCount; i++) {
         copy_string(config.keys[i].icon, sizeof(config.keys[i].icon), kDefaults[i].icon);
         if (kDefaults[i].consumer_usage != 0) {

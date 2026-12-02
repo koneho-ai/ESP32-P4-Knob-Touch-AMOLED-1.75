@@ -269,16 +269,23 @@ void MacroPadApp::loadConfigAndApply()
     if (!_ui || !_page_root) {
         return;
     }
-    MacroPadConfig fresh;
-    macropad_config_defaults(fresh);
-    bool from_file = macropad_config_load(fresh);
+    // NOTE: MacroPadConfig is ~14 KB and the main task stack is 3584 bytes —
+    // a stack local here overflowed it and panic-looped the board.
+    // Keep the scratch config on the heap instead.
+    MacroPadConfig *fresh = new (std::nothrow) MacroPadConfig();
+    if (!fresh) {
+        return;
+    }
+    macropad_config_defaults(*fresh);
+    bool from_file = macropad_config_load(*fresh);
     if (_state_mutex) {
         xSemaphoreTake(_state_mutex, portMAX_DELAY);
     }
-    _config = fresh;
+    _config = *fresh;
     if (_state_mutex) {
         xSemaphoreGive(_state_mutex);
     }
+    delete fresh;
     _ui->setConfig(_config);
     char footer[128];
     if (from_file) {
