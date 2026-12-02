@@ -1,0 +1,130 @@
+/*
+ * SPDX-FileCopyrightText: 2026 koneho-ai
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "driver/jpeg_decode.h"
+#include "driver/ppa.h"
+#include "esp_jpeg_dec.h"
+#include "lvgl.h"
+
+struct media_file;
+struct media_reader;
+
+namespace esp_brookesia::apps {
+
+/*
+ * MuseVideoAvatar — the Muse app's video avatar.
+ *
+ * Plays the 232x232 MJPEG AVI clips from /sdcard/avatar/ (the same clips
+ * the AvatarSpike preview cycled) as the avatar face, in place of the
+ * procedural muse_pixel avatar. The frame is HW-JPEG-decoded, then
+ * upscaled to the full 466x466 display with the P4's PPA (Pixel
+ * Processing Accelerator) into a PSRAM buffer that an lv_image shows, so
+ * the ring, captions, mic meter and state label keep working around it
+ * (unlike the spike's Mode A dummy-draw, which pauses LVGL).
+ *
+ * The spike's Mode B (LVGL image) showed corrupted video: its HW decode
+ * returns rows at the MCU-aligned stride (240 px for a 232 px frame) and
+ * the spike copied the buffer flat into a tightly-packed 232 px image,
+ * which shears every row. This component upscales from the decoder's
+ * stride (PPA reads the 232x232 block out of the 240-stride buffer), so
+ * the shear is gone and the output is full-screen.
+ *
+ * Decoding happens on the LVGL task, one frame per frameTick (~24 fps
+ * paced by a frame clock), so the buffer is only ever written on the
+ * LVGL task and only read by LVGL's draw pass on the same task — no
+ * cross-task handoff, no double buffer needed.
+ *
+ * If a clip cannot be opened (no SD card, file missing) selectClip
+ * returns false and the UI falls back to the procedural avatar.
+ */
+class MuseVideoAvatar {
+public:
+    static constexpr int kSrcPx = 232;   /* clip frame size */
+    static constexpr int kOutPx = 466;   /* display size (full screen) */
+    static constexpr const char *kClipDir = "/sdcard/avatar";
+    static constexpr size_t kPoolBytes = 512 * 1024;   /* media_reader frame pool */
+
+    MuseVideoAvatar();
+    ~MuseVideoAvatar();
+
+    MuseVideoAvatar(const MuseVideoAvatar &) = delete;
+    MuseVideoAvatar &operator=(const MuseVideoAvatar &) = delete;
+
+    /* Allocate the frame buffer and the JPEG decoder. Idempotent. */
+    bool begin();
+    /* Close the current clip and free the decoder and buffer. */
+    void end();
+
+    /* Switch to a clip by name (e.g. "surprised"). Opens
+     * /sdcard/avatar/<name>.avi and resets the frame clock. Returns false
+     * when the clip cannot be opened; the previous clip (if any) is closed. */
+    bool selectClip(const char *clip);
+    /* Close the current clip, keeping the decoder and buffer for the next
+     * clip. */
+    void stop();
+    /* Advance one frame when the frame clock says so. Returns true when a
+     * new frame was decoded into the buffer (the caller invalidates the
+     * image). At end-of-clip the same clip reopens, so it loops. */
+    bool tick();
+    /* The LVGL image descriptor for the avatar image (valid after begin). */
+    const lv_image_dsc_t *descriptor() const
+    {
+        return &_dsc;
+    }
+    bool active() const
+    {
+        return _reader != nullptr;
+    }
+    const char *clip() const
+    {
+        return _clip;
+    }
+    /* Completed loops of the current clip (resets when a new clip is
+     * selected). Lets the UI play exactly one full loop of a clip. */
+    uint32_t loops() const
+    {
+        return _loops;
+    }
+
+private:
+    bool initDecoder();
+    bool openClip(const char *clip);
+    void closeClip();
+    bool decodeFrame(const uint8_t *data, size_t len);
+    /* Upscale a decoded kSrcPx frame (at decoder stride) to the kOutPx
+     * output buffer with the PPA. Falls back to a software nearest-
+     * neighbour upscale when the PPA is unavailable or fails. */
+    bool upscaleFrame(const uint8_t *pixels, uint16_t stride_px, uint16_t rows,
+                      uint16_t w, uint16_t h);
+    bool upscaleSoftware(const uint8_t *pixels, uint16_t stride_px, uint16_t w, uint16_t h);
+
+    media_file *_file = nullptr;
+    media_reader *_reader = nullptr;
+
+    jpeg_decoder_handle_t _hw_jpeg = nullptr;
+    jpeg_dec_handle_t _sw_jpeg = nullptr;
+    uint8_t *_hw_buf = nullptr;
+    size_t _hw_buf_size = 0;
+    uint8_t *_sw_buf = nullptr;
+    size_t _sw_buf_size = 0;
+    size_t _cache_line = 64;
+
+    ppa_client_handle_t _ppa = nullptr;   /* PPA SRM client for the upscale */
+    uint8_t *_frame_buf = nullptr;   /* kOutPx x kOutPx RGB565 in PSRAM */
+    lv_image_dsc_t _dsc = {};
+    char _clip[32] = {};
+    int64_t _next_frame_us = 0;
+    uint32_t _frame_ms = 41;   /* ~24 fps */
+    uint32_t _loops = 0;   /* completed loops of the current clip */
+    bool _begun = false;
+};
+
+} // namespace esp_brookesia::apps

@@ -40,7 +40,6 @@
 #include "Gallery.hpp"
 #include "Reader.hpp"
 #include "Motion.hpp"
-#include "XiaozhiApp.hpp"
 #if CONFIG_MUSE_APP_ENABLED
 #include "MuseApp.hpp"
 #endif
@@ -181,6 +180,16 @@ extern "C" void app_main(void)
         ESP_UTILS_CHECK_FALSE_EXIT(phone->initAppFromRegistry(inited_apps), "Init app registry failed");
         ESP_UTILS_CHECK_FALSE_EXIT(phone->installAppFromRegistry(inited_apps), "Install app registry failed");
 
+        /* Muse first, MacroPad second: the two apps the user opens most. */
+#if CONFIG_MUSE_APP_ENABLED
+        auto muse_app = esp_brookesia::apps::MuseApp::requestInstance();
+        ESP_UTILS_CHECK_FALSE_EXIT(phone->installApp(muse_app), "Start Muse failed");
+#endif
+#if CONFIG_MACROPAD_APP_ENABLED
+        auto macropad_app = esp_brookesia::apps::MacroPadApp::requestInstance();
+        ESP_UTILS_CHECK_FALSE_EXIT(phone->installApp(macropad_app), "Start MacroPad failed");
+#endif
+
         auto app2 = esp_brookesia::apps::Calculator::requestInstance();
         ESP_UTILS_CHECK_FALSE_EXIT(phone->installApp(app2), "Start Calculator failed");
         auto app = esp_brookesia::apps::Drawpanel::requestInstance();
@@ -202,16 +211,6 @@ extern "C" void app_main(void)
         ESP_UTILS_CHECK_FALSE_EXIT(phone->installApp(reader_app), "Start Reader failed");
         auto motion_app = esp_brookesia::apps::Motion::requestInstance();
         ESP_UTILS_CHECK_FALSE_EXIT(phone->installApp(motion_app), "Start Motion failed");
-        auto xiaozhi_app = esp_brookesia::apps::XiaozhiApp::requestInstance();
-        ESP_UTILS_CHECK_FALSE_EXIT(phone->installApp(xiaozhi_app), "Start Xiaozhi failed");
-#if CONFIG_MUSE_APP_ENABLED
-        auto muse_app = esp_brookesia::apps::MuseApp::requestInstance();
-        ESP_UTILS_CHECK_FALSE_EXIT(phone->installApp(muse_app), "Start Muse failed");
-#endif
-#if CONFIG_MACROPAD_APP_ENABLED
-        auto macropad_app = esp_brookesia::apps::MacroPadApp::requestInstance();
-        ESP_UTILS_CHECK_FALSE_EXIT(phone->installApp(macropad_app), "Start MacroPad failed");
-#endif
         auto app6 = esp_brookesia::apps::Settings::requestInstance();
         ESP_UTILS_CHECK_FALSE_EXIT(phone->installApp(app6), "Start Settings failed");
 

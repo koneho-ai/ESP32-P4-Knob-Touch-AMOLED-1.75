@@ -725,6 +725,7 @@ void MuseApp::refreshUi()
     }
     _ui->setMode(uiMode(state));
     _ui->setWorking(_call_working.load());
+    _ui->setInCall(_in_call.load());
     if (state == State::Listening) {
         _ui->setLevel(_input_pcm_peak.load() / VOICE_FULL_SCALE);
     } else if (state == State::Speaking) {
@@ -809,7 +810,7 @@ const char *MuseApp::hintText(State state)
         return offlineHint();
     case State::Ready:
 #if CONFIG_MUSE_REALTIME_VOICE
-        return "Tap to talk \u2022 hold: call";
+        return "Tap the mic to talk \u2022 hold: call";
 #else
         return "Tap to talk";
 #endif
@@ -886,6 +887,7 @@ void MuseApp::knobCallback(int steps, void *user_ctx)
         char text[24];
         snprintf(text, sizeof(text), "Volume %d%%", audio_service_get_volume());
         instance->_ui->showToast(text);
+        instance->_ui->showVolume(audio_service_get_volume());
     }
 }
 
@@ -1464,7 +1466,7 @@ void MuseApp::handleAppVisible()
     // The session starts lazily on the first open so the app costs nothing
     // (no task, no RAM) until the user opens it.
     if (!_session_started.load()) {
-        if (!_client->start()) {
+        if (_client->start() != ESP_OK) {
             setError("Start Muse session");
             return;
         }
@@ -2627,7 +2629,7 @@ void MuseApp::callAudio()
                          muse_vc_gate_mic_open(&gate, now);
         _input_pcm_peak.store(mic ? peak : 0);
         if (mic && _client) {
-            uint32_t out_samples = 0;
+            uint32_t out_samples = _input_resampler_max_samples;
             if (esp_ae_rate_cvt_process(
                     _input_resampler,
                     reinterpret_cast<esp_ae_sample_t>(mono24),
@@ -2648,7 +2650,7 @@ void MuseApp::callAudio()
         }
         if (n > 0) {
             muse_vc_gate_playout(&gate, out16, n, now, CALL_SPEAKER_LAG_US);
-            uint32_t out_samples = 0;
+            uint32_t out_samples = _output_resampler_max_samples;
             if (esp_ae_rate_cvt_process(
                     _output_resampler,
                     reinterpret_cast<esp_ae_sample_t>(out16),
@@ -2738,7 +2740,7 @@ void MuseApp::callAudio()
             if (n == 0) {
                 break;
             }
-            uint32_t out_samples = 0;
+            uint32_t out_samples = _output_resampler_max_samples;
             if (esp_ae_rate_cvt_process(
                     _output_resampler,
                     reinterpret_cast<esp_ae_sample_t>(out16),
@@ -2837,7 +2839,7 @@ void MuseApp::inputAudio()
         if (!_client) {
             continue;
         }
-        uint32_t out_samples = 0;
+        uint32_t out_samples = _input_resampler_max_samples;
         if (esp_ae_rate_cvt_process(
                 _input_resampler,
                 reinterpret_cast<esp_ae_sample_t>(mono24),
@@ -2913,7 +2915,7 @@ void MuseApp::playAudio()
         if (!_accept_playback.load()) {
             continue;  // Stale audio from a cancelled turn: drop it.
         }
-        uint32_t out_samples = 0;
+        uint32_t out_samples = _output_resampler_max_samples;
         if (esp_ae_rate_cvt_process(
                 _output_resampler,
                 reinterpret_cast<esp_ae_sample_t>(in16),

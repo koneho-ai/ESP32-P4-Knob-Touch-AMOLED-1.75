@@ -1116,6 +1116,10 @@ static void kick_advertising(void)
     if (s_mutex) {
         xSemaphoreGive(s_mutex);
     }
+    ESP_LOGI(TAG, "DIAG kick: started=%d svc=%d adv_en=%d quiet=%d active=%d pend=%d conn=0x%04x go=%d",
+             (int)s_started, (int)s_service_started, (int)s_advertising_enabled,
+             (int)s_quiet, (int)s_advertising_active, (int)s_adv_config_pending,
+             (unsigned)atomic_load(&s_conn_id), (int)go);
     if (!go) {
         return;
     }
@@ -1408,6 +1412,7 @@ static void gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
     if (!s_started) {
         return;
     }
+    ESP_LOGI(TAG, "DIAG gatts_cb event=%d gatts_if=%d", (int)event, (int)gatts_if);
     /* Ignore events for other GATT applications (there should be none). */
     if (event != ESP_GATTS_REG_EVT && gatts_if != ESP_GATT_IF_NONE
         && gatts_if != s_gatts_if) {
@@ -1628,6 +1633,17 @@ esp_err_t muse_ble_pairing_init(const muse_ble_pairing_config_t *config)
         ESP_LOGW(TAG, "set_local_mtu(512) failed; continuing with the default");
     }
 
+/* NOTE: s_started must be set BEFORE any BLE callback is registered:
+     * the Bluedroid task runs at a higher priority and can deliver
+     * REG_EVT before this function returns; gatts_cb/gap_cb drop
+     * events while s_started is false, which used to lose the one
+     * registration event and leave the service unstarted forever. */
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    s_started = true;
+    s_provisioned = config->provisioned;
+    s_state = config->provisioned ? MUSE_BLE_PAIRING_STATE_PROVISIONED
+    : MUSE_BLE_PAIRING_STATE_IDLE;
+    xSemaphoreGive(s_mutex);
     esp_err_t err = esp_ble_gap_register_callback(gap_cb);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "gap_register_callback failed: %s", esp_err_to_name(err));
@@ -1655,12 +1671,6 @@ esp_err_t muse_ble_pairing_init(const muse_ble_pairing_config_t *config)
         goto fail;
     }
 
-    xSemaphoreTake(s_mutex, portMAX_DELAY);
-    s_started = true;
-    s_provisioned = config->provisioned;
-    s_state = config->provisioned ? MUSE_BLE_PAIRING_STATE_PROVISIONED
-                                  : MUSE_BLE_PAIRING_STATE_IDLE;
-    xSemaphoreGive(s_mutex);
     ESP_LOGI(TAG, "pairing server ready (node %s, provisioned=%d)",
              config->node_id, config->provisioned);
     return ESP_OK;
