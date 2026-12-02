@@ -15,6 +15,7 @@
 
 #include "app_fonts.h"
 #include "board_app.h"
+#include "imu_service.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "lvgl.h"
@@ -25,6 +26,7 @@ extern "C" {
 // No extern "C" guards of their own (SDK-verbatim headers).
 #include "muse_mem.h"     // MUSE_BIG_CAPS
 #include "muse_pixel.h"   // the avatar renderer
+#include "esp_random.h"     // tap-reaction random clip pick
 }
 
 namespace esp_brookesia::apps {
@@ -390,6 +392,16 @@ bool MuseUi::create(
     // avatar stops it (pet), so a hold anywhere else starts a call.
     lv_obj_add_event_cb(_root, rootHoldCallback, LV_EVENT_LONG_PRESSED, this);
 
+    // Full-screen video background (Phase 4.5): the bottom layer, behind
+    // every UI element. Created first so it sits at the bottom of the
+    // z-order; move_background pins it there. Hidden until a clip plays.
+    // It is not clickable, so taps and holds pass through to _root.
+    _video_bg = lv_image_create(_root);
+    lv_obj_set_size(_video_bg, kScreenPx, kScreenPx);
+    lv_obj_center(_video_bg);
+    lv_obj_add_flag(_video_bg, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_background(_video_bg);
+
     // The progress ring around the bezel.
     _ring = lv_arc_create(_root);
     lv_obj_set_size(_ring, kRingPx, kRingPx);
@@ -433,6 +445,7 @@ bool MuseUi::create(
     s_cells_valid = false;    /* a new object: redraw every cell */
     lv_obj_add_flag(_avatar, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(_avatar, avatarEventCallback, LV_EVENT_LONG_PRESSED, this);
+    lv_obj_add_event_cb(_avatar, avatarTapCallback, LV_EVENT_SHORT_CLICKED, this);
     // The canvas's black corners reach the bezel; keep the ring on top.
     lv_obj_move_foreground(_ring);
 
@@ -476,6 +489,18 @@ bool MuseUi::create(
     if (_caption_top < heard_art_bottom + 6) {
         _heard_y -= heard_art_bottom + 6 - _caption_top;   /* no room under Muse: it moves up */
     }
+    // A dark scrim behind the caption, shown only while the video is on
+    // and a caption shows: the bunny is white, so light caption text over
+    // its fur is hard to read without it. Created just before the caption
+    // so it sits behind the text but above the video background.
+    _caption_scrim = lv_obj_create(_root);
+    lv_obj_remove_style_all(_caption_scrim);
+    lv_obj_set_size(_caption_scrim, kCaptionWidthPx + 16, cap_box_h + 8);
+    lv_obj_set_style_bg_color(_caption_scrim, lv_color_black(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_caption_scrim, LV_OPA_60, LV_PART_MAIN);
+    lv_obj_set_style_radius(_caption_scrim, 10, LV_PART_MAIN);
+    lv_obj_align(_caption_scrim, LV_ALIGN_CENTER, 0, _caption_top + cap_box_h / 2);
+    lv_obj_add_flag(_caption_scrim, LV_OBJ_FLAG_HIDDEN);
     _caption = lv_label_create(_root);
     lv_obj_set_size(_caption, kCaptionWidthPx, cap_box_h);
     lv_obj_set_style_text_font(_caption, _text_font, LV_PART_MAIN);
@@ -514,6 +539,43 @@ bool MuseUi::create(
     lv_obj_add_event_cb(_gear, gearEventCallback, LV_EVENT_SHORT_CLICKED, this);
     lv_obj_add_event_cb(_gear, gearEventCallback, LV_EVENT_LONG_PRESSED, this);
 
+    // A call button in the top left, mirroring the gear: a green phone
+    // glyph in a dark-green circle. Tapping it starts (or ends) a call,
+    // the same action as the long-press off-avatar. Created before the
+    // image overlay, so a downloaded image covers it.
+    _call_btn = lv_obj_create(_root);
+    lv_obj_remove_style_all(_call_btn);
+    lv_obj_set_size(_call_btn, kCallBtnPx, kCallBtnPx);
+    lv_obj_set_pos(_call_btn, kCallBtnX, kCallBtnY);
+    lv_obj_set_style_bg_color(_call_btn, lv_color_hex(0x14532d), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_call_btn, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(_call_btn, kCallBtnPx / 2, LV_PART_MAIN);
+    lv_obj_add_flag(_call_btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *call_label = lv_label_create(_call_btn);
+    lv_label_set_text(call_label, LV_SYMBOL_CALL);
+    lv_obj_set_style_text_font(call_label, &lv_font_montserrat_24, LV_PART_MAIN);
+    lv_obj_set_style_text_color(call_label, lv_color_hex(0x4ade80), LV_PART_MAIN);
+    lv_obj_center(call_label);
+    lv_obj_add_event_cb(_call_btn, callButtonCallback, LV_EVENT_SHORT_CLICKED, this);
+
+    // Push-to-talk mic button: a big obvious TALK target at the
+    // bottom centre, above the hint. Tapping it does exactly what a tap
+    // on the avatar does (start/end a turn).
+    _mic_btn = lv_obj_create(_root);
+    lv_obj_remove_style_all(_mic_btn);
+    lv_obj_set_size(_mic_btn, kMicBtnPx, kMicBtnPx);
+    lv_obj_set_pos(_mic_btn, kMicBtnX, kMicBtnY);
+    lv_obj_set_style_bg_color(_mic_btn, lv_color_hex(0x7c3aed), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_mic_btn, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(_mic_btn, kMicBtnPx / 2, LV_PART_MAIN);
+    lv_obj_add_flag(_mic_btn, LV_OBJ_FLAG_CLICKABLE);
+    _mic_label = lv_label_create(_mic_btn);
+    lv_label_set_text(_mic_label, "TALK");
+    lv_obj_set_style_text_font(_mic_label, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_mic_label, lv_color_hex(0xffffff), LV_PART_MAIN);
+    lv_obj_center(_mic_label);
+    lv_obj_add_event_cb(_mic_btn, micButtonCallback, LV_EVENT_SHORT_CLICKED, this);
+
     // A downloaded image (Link display.*): over everything on the screen,
     // dismissed by a tap. Created last so it sits on top; hidden until the
     // first rectangle arrives (imageSync unhides it on the frame tick).
@@ -531,7 +593,12 @@ bool MuseUi::create(
     _ring_value = -1;
     _shown_lit = -1;
     _tick = lv_timer_create(tickCallback, kTickMs, this);
+    // Shake -> dizzy needs the IMU while this app is visible. Ref-counted;
+    // destroyView() stops it. If the IMU is unavailable, dizzy silently
+    // never triggers.
+    _imu_started = (imu_service_start() == ESP_OK);
     applyMode();
+    updateMicButton();
     updateTexts();
     if (_image_mutex) {
         xSemaphoreTake(_image_mutex, portMAX_DELAY);
@@ -553,6 +620,21 @@ void MuseUi::destroyView()
         _tick = nullptr;
     }
     lv_anim_delete(this, nullptr);   /* stop a shrink/grow mid-flight */
+    /* Video avatar off first: the avatar object is about to be deleted,
+     * so the video must stop showing in it. */
+    if (_video_active) {
+        _video_active = false;
+    }
+    _video.end();
+    if (_imu_started) {
+        imu_service_stop();
+        _imu_started = false;
+    }
+    _dizzy_until_us = 0;
+    _shake_swings = 0;
+    _shake_last_sign = 0;
+    _shake_holdoff_until_us = 0;
+    _shake_cooldown_until_us = 0;
     // Liveness off first (under the mutex, so a download in flight either
     // finishes before this or refuses after), then free the image buffer
     // while the mutex still serializes with the download task.
@@ -568,6 +650,11 @@ void MuseUi::destroyView()
     }
     _ring = nullptr;
     _avatar = nullptr;
+    _video_bg = nullptr;
+    _call_btn = nullptr;
+    _mic_btn = nullptr;
+    _mic_label = nullptr;
+    _caption_scrim = nullptr;
     _gear = nullptr;
     _image = nullptr;
     _state_label = nullptr;
@@ -616,17 +703,82 @@ muse_mode_t MuseUi::avatarMode(Mode mode)
 void MuseUi::setMode(Mode mode)
 {
     if (_mode != mode) {
+        /* Each return to Ready is a new idle period: alternate the idle
+         * clip between gentle and playful. */
+        if (mode == Mode::Ready) {
+            _idle_alternate = !_idle_alternate;
+        }
         _mode = mode;
         _avatar_mode = avatarMode(mode);
         _mode_since_us = esp_timer_get_time();
         _mode_valid = false;
+        if (mode == Mode::Speaking) {
+            refreshSpeakingClip();
+        }
     }
     applyMode();
+    updateMicButton();
 }
 
 void MuseUi::setWorking(bool working)
 {
     _working = working;
+}
+
+void MuseUi::setInCall(bool in_call)
+{
+    if (_in_call == in_call) {
+        return;
+    }
+    _in_call = in_call;
+    /* The video keeps playing during a call now (the user wants the
+     * video face, not the pixel avatar). Only the TALK button changes:
+     * it hides while a call is active. */
+    updateMicButton();
+}
+
+/* TALK/STOP button, contextual: TALK when idle, STOP while a turn is
+ * running, hidden during a call and in states where no turn can start. */
+void MuseUi::updateMicButton()
+{
+    if (!_mic_btn || !_mic_label) {
+        return;
+    }
+    if (_in_call) {
+        lv_obj_add_flag(_mic_btn, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    const char *label = nullptr;
+    switch (_mode) {
+    case Mode::Ready:
+        label = "TALK";
+        break;
+    case Mode::Listening:
+    case Mode::Thinking:
+    case Mode::Speaking:
+        label = "STOP";
+        break;
+    default:
+        label = nullptr;   /* Busy/Offline/NotProvisioned/Error: hidden */
+        break;
+    }
+    if (!label) {
+        lv_obj_add_flag(_mic_btn, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    lv_label_set_text(_mic_label, label);
+    lv_obj_clear_flag(_mic_btn, LV_OBJ_FLAG_HIDDEN);
+}
+
+void MuseUi::showVolume(int volume)
+{
+    if (volume < 0) {
+        volume = 0;
+    } else if (volume > 100) {
+        volume = 100;
+    }
+    _volume_ring = volume;
+    _volume_show_until_us = esp_timer_get_time() + 1500000;   /* 1.5 s */
 }
 
 void MuseUi::setLevel(float level)
@@ -651,6 +803,10 @@ void MuseUi::setChatMessage(const char *role, const char *text)
         copyText(_user_text, sizeof(_user_text), text);
     } else {
         copyText(_reply_text, sizeof(_reply_text), text);
+    }
+    /* A reply that arrives while speaking can change the mood clip. */
+    if (_mode == Mode::Speaking) {
+        refreshSpeakingClip();
     }
     updateTexts();
 }
@@ -831,6 +987,70 @@ void MuseUi::gearEventCallback(lv_event_t *event)
     }
 }
 
+/*
+ * The call button (top left): a tap starts (or ends) a call, the same
+ * action as the long-press off-avatar. Both the tap and the long press
+ * stop here so the tap never also reaches the root's SHORT_CLICKED
+ * (talk) and the long press never also reaches the root's LONG_PRESSED
+ * (which would start a second call).
+ */
+void MuseUi::callButtonCallback(lv_event_t *event)
+{
+    auto *instance = static_cast<MuseUi *>(lv_event_get_user_data(event));
+    if (!instance) {
+        return;
+    }
+    lv_event_stop_bubbling(event);
+    if (instance->_hold_callback) {
+        instance->_hold_callback(instance->_hold_context);
+    }
+}
+
+/*
+ * The push-to-talk mic button: a tap does exactly what a tap on the
+ * avatar does (start/end a turn). It stops here so the tap never also
+ * reaches the root's SHORT_CLICKED (which would start a second turn).
+ */
+void MuseUi::micButtonCallback(lv_event_t *event)
+{
+    auto *instance = static_cast<MuseUi *>(lv_event_get_user_data(event));
+    if (!instance) {
+        return;
+    }
+    lv_event_stop_bubbling(event);
+    if (instance->_action_callback) {
+        instance->_action_callback(instance->_action_context);
+    }
+}
+
+/*
+ * Tap on the avatar: play a random expressive animation for ~2 s as
+ * immediate feedback, then fall back to the normal state clip. This
+ * does NOT stop bubbling: the tap must still reach the root's
+ * SHORT_CLICKED so the turn starts. The pool is the expressive clips
+ * only (no state clips, no sad).
+ */
+void MuseUi::avatarTapCallback(lv_event_t *event)
+{
+    auto *instance = static_cast<MuseUi *>(lv_event_get_user_data(event));
+    if (!instance) {
+        return;
+    }
+    static const char *kTapPool[] = {
+        "happy", "excited", "playful", "tickle", "laughing", "curious",
+        "surprised", "proud", "determined", "confused", "shy",
+    };
+    static constexpr int kTapPoolCount =
+        (int)(sizeof(kTapPool) / sizeof(kTapPool[0]));
+    const char *pick = kTapPool[esp_random() % (uint32_t)kTapPoolCount];
+    strncpy(instance->_tap_clip, pick, sizeof(instance->_tap_clip) - 1);
+    instance->_tap_clip[sizeof(instance->_tap_clip) - 1] = '\0';
+    /* One full loop of the picked clip: armed here, the loop window is
+     * set when the clip actually starts playing (updateVideoAvatar). */
+    instance->_tap_armed = true;
+    instance->_tap_until_loop = 0;
+}
+
 void MuseUi::applyMode()
 {
     if (_mode_valid || !_ring || !_state_label) {
@@ -890,15 +1110,23 @@ void MuseUi::frameTick()
         pose_mode = MUSE_MODE_BOOT;
         mode_t = (float)(now_us - _boot_started_us) / 1e6f;
     }
-    muse_pose_t pose = {};
-    pose.mode = pose_mode;
-    pose.t = now;
-    pose.mode_t = mode_t;
-    pose.level = _level_smooth;
-    pose.happy = happiness();
-    pose.working = _working ? 1 : 0;   /* live calls only (Phase 4.1) */
-    muse_pixel_render(&pose);
-    invalidate_muse();
+    /* Shake -> dizzy (idle only). Runs before the video pick so a shake
+     * shows the dizzy clip on the same tick. */
+    updateShake();
+    updateCaptionScrim();
+    /* Video avatar (Phase 4.5): the clip for the current mode and mood,
+     * or the procedural avatar when no clip is available. */
+    if (!updateVideoAvatar(pose_mode)) {
+        muse_pose_t pose = {};
+        pose.mode = pose_mode;
+        pose.t = now;
+        pose.mode_t = mode_t;
+        pose.level = _level_smooth;
+        pose.happy = happiness();
+        pose.working = _working ? 1 : 0;   /* live calls only (Phase 4.1) */
+        muse_pixel_render(&pose);
+        invalidate_muse();
+    }
 
     updateRing(now);
     updateMeter();
@@ -917,11 +1145,20 @@ void MuseUi::frameTick()
 void MuseUi::updateRing(float now)
 {
     // Ring: phase progress while listening/speaking, a spinner while thinking.
+    // A recent knob turn shows the volume level instead, briefly.
     int ring = 0;
-    if (_avatar_mode == MUSE_MODE_LISTENING || _avatar_mode == MUSE_MODE_SPEAKING) {
-        ring = (int)(_progress * kRingRange);
-    } else if (_avatar_mode == MUSE_MODE_THINKING) {
-        ring = kRingRange / 6;
+    if (_volume_ring >= 0 && esp_timer_get_time() < _volume_show_until_us) {
+        ring = _volume_ring * kRingRange / 100;
+    } else if (_volume_ring >= 0) {
+        _volume_ring = -1;
+        _ring_value = -1;
+    }
+    if (_volume_ring < 0) {
+        if (_avatar_mode == MUSE_MODE_LISTENING || _avatar_mode == MUSE_MODE_SPEAKING) {
+            ring = (int)(_progress * kRingRange);
+        } else if (_avatar_mode == MUSE_MODE_THINKING) {
+            ring = kRingRange / 6;
+        }
     }
     if (_avatar_mode == MUSE_MODE_THINKING) {
         // Move the indicator rather than rotate the arc: a rotation redraws
@@ -1027,6 +1264,201 @@ void MuseUi::setCanvasPx(int px)
     s_muse_src.header.stride = px * sizeof(uint16_t);
     muse_pixel_set_size(px);
     lv_image_set_src(_avatar, &s_muse_src);   /* picks up the new size */
+}
+
+/* ---- Video avatar (Phase 4.5) ---- */
+
+const char *MuseUi::idleClip()
+{
+    return _idle_alternate ? "playful" : "gentle";
+}
+
+void MuseUi::refreshSpeakingClip()
+{
+    const char *mood = muse_mood_for_text(_reply_text[0] ? _reply_text : _user_text);
+    snprintf(_speaking_clip, sizeof(_speaking_clip), "%s", mood);
+}
+
+const char *MuseUi::videoClipForMode(muse_mode_t pose_mode)
+{
+    /* A pet overrides everything with the happy clip while it lasts. */
+    if (happiness() > 0) {
+        return "happy";
+    }
+    /* A shake plays the dizzy clip for ~4 s (idle only: it must not hijack
+     * a conversation once a turn has started). */
+    if (_mode == Mode::Ready && _dizzy_until_us > esp_timer_get_time()) {
+        return "dizzy";
+    }
+    /* Tap reaction: a random expressive clip for one full loop. Pet and
+     * shake take priority (checked above); this must not hijack a call. */
+    if (_tap_clip[0] != '\0' && !_in_call) {
+        if (_tap_armed) {
+            return _tap_clip;   /* not started yet: select it */
+        }
+        if (strcmp(_video.clip(), _tap_clip) == 0 &&
+                _video.loops() < _tap_until_loop) {
+            return _tap_clip;
+        }
+    }
+    /* The video keeps playing during a realtime call, with the same
+     * mood/state clip logic as outside a call. */
+    /* The boot/wake-up animation plays the waking clip. */
+    if (pose_mode == MUSE_MODE_BOOT) {
+        return "waking";
+    }
+    switch (_mode) {
+    case Mode::Listening:
+        return "listening";
+    case Mode::Thinking:
+        return _working ? "working" : "thinking";
+    case Mode::Speaking:
+        return _speaking_clip;
+    case Mode::Ready:
+        return idleClip();
+    case Mode::Busy:
+        return "thinking";   /* preparing/connecting looks like thinking */
+    case Mode::Offline:
+    case Mode::NotProvisioned:
+    case Mode::Error:
+    default:
+        return nullptr;   /* these keep the procedural avatar */
+    }
+}
+
+bool MuseUi::updateVideoAvatar(muse_mode_t pose_mode)
+{
+    if (!_avatar) {
+        return false;
+    }
+    const char *want = videoClipForMode(pose_mode);
+    if (!want) {
+        if (_video_active) {
+            _video_active = false;
+            _video.stop();
+            if (_video_bg) {
+                lv_obj_add_flag(_video_bg, LV_OBJ_FLAG_HIDDEN);
+            }
+            /* The procedural avatar is the face again. */
+            lv_obj_set_style_opa(_avatar, LV_OPA_COVER, LV_PART_MAIN);
+            updateCaptionScrim();
+            s_cells_valid = false;
+        }
+        return false;
+    }
+    if (!_video.selectClip(want)) {
+        /* Clip unavailable (no SD card, file missing): procedural avatar. */
+        if (_video_active) {
+            _video_active = false;
+            if (_video_bg) {
+                lv_obj_add_flag(_video_bg, LV_OBJ_FLAG_HIDDEN);
+            }
+            lv_obj_set_style_opa(_avatar, LV_OPA_COVER, LV_PART_MAIN);
+            updateCaptionScrim();
+            s_cells_valid = false;
+        }
+        return false;
+    }
+    /* Tap reaction: when the tap clip first starts, arm its one-loop
+     * window (it ends when the player completes a full loop of it).
+     * selectClip just ran, so loops() is this clip's count (0 fresh). */
+    if (_tap_armed && _tap_clip[0] != '\0' && strcmp(want, _tap_clip) == 0) {
+        _tap_until_loop = _video.loops() + 1;
+        _tap_armed = false;
+    }
+    if (!_video_active) {
+        _video_active = true;
+        /* The video is the face now: show the full-screen background and
+         * make the procedural avatar transparent. It stays clickable, so
+         * a long-press on the face still pets (its handler stops the
+         * event bubbling to the root's call handler). */
+        if (_video_bg) {
+            lv_image_set_src(_video_bg, _video.descriptor());
+            lv_obj_clear_flag(_video_bg, LV_OBJ_FLAG_HIDDEN);
+        }
+        /* The ring must stay above the video background. */
+        if (_ring) {
+            lv_obj_move_foreground(_ring);
+        }
+        lv_obj_set_style_opa(_avatar, LV_OPA_TRANSP, LV_PART_MAIN);
+        updateCaptionScrim();
+    }
+    if (_video.tick()) {
+        if (_video_bg) {
+            lv_obj_invalidate(_video_bg);
+        }
+    }
+    return true;
+}
+
+void MuseUi::updateCaptionScrim()
+{
+    if (!_caption_scrim) {
+        return;
+    }
+    if (_video_active && _caption_shown) {
+        lv_obj_clear_flag(_caption_scrim, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(_caption_scrim, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+/*
+ * Shake -> dizzy. Polls the IMU about every 20 ms while the app is idle
+ * and counts swings: an accel peak over 1.2 g whose direction is opposite
+ * the previous swing. Three swings inside 0.7 s trigger the dizzy clip
+ * for 4 s, with a 1.5 s holdoff and a 6 s cooldown. Uses the existing
+ * imu_service; if it has no sample yet (still calibrating) or is gone,
+ * this silently does nothing.
+ */
+void MuseUi::updateShake()
+{
+    if (!_imu_started) {
+        return;
+    }
+    const int64_t now = esp_timer_get_time();
+    if (now - _shake_last_poll_us < 20000) {
+        return;   /* ~20 ms poll */
+    }
+    _shake_last_poll_us = now;
+    if (_mode != Mode::Ready) {
+        /* Idle only; drop any partial shake so it cannot carry over. */
+        _shake_swings = 0;
+        _shake_last_sign = 0;
+        return;
+    }
+    if (now < _shake_cooldown_until_us || now < _shake_holdoff_until_us) {
+        return;
+    }
+    imu_sample_t s;
+    if (imu_service_get(&s) != ESP_OK) {
+        return;
+    }
+    const float ax = s.accel[0];
+    const float ay = s.accel[1];
+    const float dom = (fabsf(ax) >= fabsf(ay)) ? ax : ay;
+    const int sign = (dom > 0.0f) ? 1 : -1;
+    if (fabsf(dom) <= 1.2f || sign == _shake_last_sign) {
+        return;   /* not a swing, or the same direction as the last one */
+    }
+    _shake_last_sign = sign;
+    _shake_swing_us[0] = _shake_swing_us[1];
+    _shake_swing_us[1] = _shake_swing_us[2];
+    _shake_swing_us[2] = now;
+    if (_shake_swings < 3) {
+        _shake_swings++;
+    }
+    if (_shake_swings < 3) {
+        return;
+    }
+    if (now - _shake_swing_us[0] > 700000) {
+        return;   /* the 3 swings span more than 0.7 s: not a shake */
+    }
+    _dizzy_until_us = now + 4000000;          /* dizzy for 4 s */
+    _shake_holdoff_until_us = now + 1500000;  /* 1.5 s holdoff */
+    _shake_cooldown_until_us = now + 6000000; /* 6 s cooldown */
+    _shake_swings = 0;
+    _shake_last_sign = 0;
 }
 
 int MuseUi::replyBottom(int w, int ring_in)

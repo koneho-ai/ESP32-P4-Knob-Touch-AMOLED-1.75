@@ -884,8 +884,10 @@ static bool resolve_vm(char *err, size_t err_cap)
 static bool open_subscription(void)
 {
     s_last_seq = s_last_row_seq = 0;
-    s_conn.sub_id = open_stream(K_SUB, "POST", "/chat/subscribe", "application/json", "application/x-ndjson", "{}",
-                                true);
+    /* Scope the subscription to the gadget's dedicated side chat, so its
+     * replies arrive here (a bare "{}" only delivers main-chat events). */
+    s_conn.sub_id = open_stream(K_SUB, "POST", "/chat/subscribe", "application/json", "application/x-ndjson",
+                                "{\"session_id\":\"" MUSE_GADGET_SESSION_ID "\"}", true);
     return s_conn.sub_id != 0;
 }
 
@@ -1272,6 +1274,8 @@ static void send_chat(const char *text, const char *modality, bool spoken, cJSON
     if (!provided) {
         cJSON_AddStringToObject(body, "message", text);
         cJSON_AddStringToObject(body, "output_modality", modality);
+        /* Same dedicated side chat as the voice notes (see MUSE_GADGET_SESSION_ID). */
+        cJSON_AddStringToObject(body, "session_id", MUSE_GADGET_SESSION_ID);
     }
     if (spoken) {
         cJSON_AddStringToObject(body, "device", MUSE_CHAT_SPOKEN_DEVICE);
@@ -1990,20 +1994,36 @@ static void start_tts(void)
             continue;
         }
         /*
-         * Replies are text, shown at reading pace: silence in place of speech
-         * paces the captions and ends the turn. To speak them instead, send
-         * the message's text (s_turn.texts + i * TEXT_MAX, if texts was
-         * allocated; up to TEXT_MAX - 1 bytes) to a TTS API of your choice and
-         * play the MP3 it returns. In place of the silence below: keep
-         * m.tts = TTS_ACTIVE and s_turn.tts_msg = i, set s_turn.silent = false,
-         * m.pcm_start = s_turn.pcm_out, m.pcm_frames = 0, s_turn.mp3_len = 0,
-         * s_turn.mp3_ended = false, s_turn.kbps = 0, s_turn.down_rate = 0 and
-         * mp3dec_init(&s_turn.dec). Then, on this task, pass the MP3 to
-         * tts_data() as it arrives (it buffers up to MP3_BUF and drops the
-         * rest, so hold off while it's full) and set s_turn.mp3_ended at the
-         * end. decode() plays it at the speaker's volume, captions following,
-         * and finishes the message once it's drained.
+         * Speak the reply with Muse's own voice: GET the reply's MP3 from
+         * /api/voice/tts-stream (same authenticated link, no third party)
+         * and play it through decode()/tts_data(). If the fetch cannot be
+         * started, fall back to silence-paced captions below.
          */
+        {
+            char tts_path[160];
+            snprintf(tts_path, sizeof(tts_path), "/api/voice/tts-stream?message_id=%s", m.id);
+            int64_t tts_id = open_stream(K_TTS, "GET", tts_path, nullptr, "audio/mpeg", nullptr, true);
+            if (tts_id) {
+                stream_t *ts = find_stream(tts_id);
+                if (ts) {
+                    ts->msg = i;
+                }
+                m.pcm_start = s_turn.pcm_out;
+                m.pcm_frames = 0;
+                m.tts = TTS_ACTIVE;
+                s_turn.tts_msg = i;
+                s_turn.silent = false;
+                s_turn.mp3_len = 0;
+                s_turn.mp3_ended = false;
+                s_turn.kbps = 0;
+                s_turn.down_rate = 0;
+                mp3dec_init(&s_turn.dec);
+                ESP_LOGI(TAG, "speaking message %s via tts-stream", m.id);
+                show_reply_start(m);
+                return;
+            }
+            ESP_LOGW(TAG, "tts-stream open failed, falling back to captions for %s", m.id);
+        }
         m.pcm_start = s_turn.pcm_out;
         /* Paced to the text kept: a reply longer than CAPTION_TEXT shows what
          * was kept at reading pace, not stretched over the whole reply's time

@@ -13,6 +13,8 @@
 #include "freertos/semphr.h"
 #include "lvgl.h"
 #include "muse_state.h"   // muse_mode_t, the avatar's animation mode
+#include "MuseVideoAvatar.hpp"
+#include "muse_mood.hpp"
 
 namespace esp_brookesia::apps {
 
@@ -113,6 +115,8 @@ public:
     /* A call's Muse is busy on work it was asked for: the thinking avatar's
      * working variant (types on a little keyboard). Only read in THINKING. */
     void setWorking(bool working);
+    void setInCall(bool in_call);
+    void showVolume(int volume);
     /* Loudness of the voice heard or spoken, 0 to 1 */
     void setLevel(float level);
     /* Phase progress, 0 to 1: recording length while listening, reply
@@ -168,12 +172,22 @@ private:
     static constexpr int kGearPx = 40;
     static constexpr int kGearX = 315;
     static constexpr int kGearY = 40;
+    // Call button: 40x40 at top-left, mirroring the gear (centred
+    // (131, 60)), clear of the centred state label. A green phone glyph.
+    static constexpr int kCallBtnPx = 40;
+    // Push-to-talk mic button: 56x56, bottom-centre, above the hint
+    // (y=442); a big obvious TALK target.
+    static constexpr int kMicBtnPx = 56;
+    static constexpr int kMicBtnX = 205;
+    static constexpr int kMicBtnY = 380;
+    static constexpr int kCallBtnX = 111;
+    static constexpr int kCallBtnY = 40;
     static constexpr int kAnswerMs = 300;         // Muse making room for a reply, and back
     static constexpr uint32_t kToastMs = 1200;
     static constexpr float kHappySecs = 1.6f;     // SDK HAPPY_SECS
     static constexpr float kBootSecs = 1.4f;      // the avatar's wake-up animation
 
-    static constexpr uint32_t kColorRingBg = 0x140f22;
+    static constexpr uint32_t kColorRingBg = 0x3a3358;   // visible on the black video bg
     static constexpr uint32_t kColorMeterOff = 0x1d1733;
     static constexpr uint32_t kColorDim = 0x8b84a8;
     static constexpr uint32_t kColorCaption = 0xd8d2ff;
@@ -188,10 +202,29 @@ private:
     void applyMode();
     void updateTexts();
     void frameTick();
+    /* Video avatar (Phase 4.5): picks the clip for the current mode and
+     * texts, advances it, and shows it in place of the procedural avatar.
+     * Returns true while the video is on screen. Falls back to the
+     * procedural avatar when no clip is available. */
+    bool updateVideoAvatar(muse_mode_t pose_mode);
+    /* The clip the current mode wants, or nullptr for states that keep the
+     * procedural avatar (offline, not provisioned, error). */
+    const char *videoClipForMode(muse_mode_t pose_mode);
+    /* Idle alternates gentle/playful each time the app becomes ready. */
+    const char *idleClip();
+    /* Recompute the speaking clip from the reply (or user) text. */
+    void refreshSpeakingClip();
     void imageSync();
     void imageHideLocked();   // with the display lock held, or on the LVGL task
     void updateRing(float now);
     void updateMeter();
+    /* Shake -> dizzy: poll the IMU and trigger the dizzy clip on a shake. */
+    void updateShake();
+    /* Show the caption scrim only while video is on and a caption shows. */
+    void updateCaptionScrim();
+    /* TALK/STOP button: label and visibility follow the app state
+     * (TALK when idle, STOP while a turn runs, hidden in a call). */
+    void updateMicButton();
     void setMeterVisible(bool visible);
     void invalidateMeter();
     void moveAvatar(int px, int y);
@@ -206,11 +239,19 @@ private:
     static void avatarEventCallback(lv_event_t *event);
     static void imageEventCallback(lv_event_t *event);
     static void gearEventCallback(lv_event_t *event);
+    static void callButtonCallback(lv_event_t *event);
+    static void micButtonCallback(lv_event_t *event);
+    static void avatarTapCallback(lv_event_t *event);
     static void moveAnimCallback(void *var, int32_t t);
 
     lv_obj_t *_root = nullptr;
     lv_obj_t *_ring = nullptr;
     lv_obj_t *_avatar = nullptr;
+    lv_obj_t *_video_bg = nullptr;   // full-screen video background (bottom layer)
+    lv_obj_t *_call_btn = nullptr;   // call button, top left
+    lv_obj_t *_mic_btn = nullptr;    // push-to-talk button, bottom centre
+    lv_obj_t *_mic_label = nullptr;  // its TALK/STOP label
+    lv_obj_t *_caption_scrim = nullptr;   // dark scrim behind the caption, video only
     lv_obj_t *_gear = nullptr;   // settings entry, top right
     lv_obj_t *_image = nullptr;   // downloaded image overlay, over everything
     lv_image_dsc_t _image_dsc = {};
@@ -237,6 +278,14 @@ private:
     muse_mode_t _avatar_mode = MUSE_MODE_IDLE;
     bool _mode_valid = false;
     bool _working = false;
+    bool _in_call = false;           // a realtime call is active (TALK hidden)
+    /* Tap -> random animation: one expressive clip for one full loop. */
+    char _tap_clip[32] = {};
+    bool _tap_armed = false;         /* tap clip picked, not yet playing */
+    uint32_t _tap_until_loop = 0;    /* loop count the tap clip runs to */
+    /* Volume ring: knob turns show the volume on the ring briefly. */
+    int _volume_ring = -1;           /* 0..100 while showing, else -1 */
+    int64_t _volume_show_until_us = 0;
 
     float _level_target = 0;
     float _level_smooth = 0;
@@ -268,6 +317,21 @@ private:
     char _hint[96] = {};
     char _user_text[256] = {};
     char _reply_text[512] = {};
+
+    /* Video avatar (Phase 4.5): the MJPEG clips from /sdcard/avatar/. */
+    MuseVideoAvatar _video;
+    bool _video_active = false;   /* the video background is on screen now */
+    /* Shake -> dizzy: QMI8658 via imu_service, polled from frameTick. */
+    int64_t _shake_last_poll_us = 0;
+    int _shake_last_sign = 0;               /* sign of the last swing */
+    int64_t _shake_swing_us[3] = {};        /* last 3 swing timestamps */
+    int _shake_swings = 0;                  /* swings recorded (0..3) */
+    int64_t _shake_holdoff_until_us = 0;    /* 1.5 s after a trigger */
+    int64_t _shake_cooldown_until_us = 0;   /* 6 s after a trigger */
+    int64_t _dizzy_until_us = 0;            /* dizzy clip window (4 s) */
+    bool _imu_started = false;
+    char _speaking_clip[32] = "speaking";
+    bool _idle_alternate = true;   /* first Ready toggles to gentle */
 };
 
 } // namespace esp_brookesia::apps

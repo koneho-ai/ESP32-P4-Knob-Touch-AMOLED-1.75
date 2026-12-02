@@ -79,8 +79,12 @@ static inline void muse_chat_reject(muse_chat_rejected_t *rejected, const char *
 #define MUSE_CHAT_SPOKEN_DEVICE "mcu-wearable"
 
 /* A voice note is a POST /chat/stream body: NOTE_HEAD, a base64 WAV, NOTE_TAIL. */
+/* The gadget's turns go to one dedicated side chat (not the main chat):
+ * session_id targets a side chat; an id the Muse has not seen starts a new
+ * one. This UUID is fixed, so every turn reuses the same side chat. */
+#define MUSE_GADGET_SESSION_ID "77cffd98-98a3-432a-9d6e-eec142444123"
 #define MUSE_HATCH_NOTE_HEAD \
-    "{\"message\":\"\",\"output_modality\":\"text\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE "\"," \
+    "{\"message\":\"Reply in plain text only, without markdown, bullet points, headings, bold, italics, code blocks, or emoji. Use simple sentences that are easy to read aloud.\",\"output_modality\":\"text\",\"session_id\":\"" MUSE_GADGET_SESSION_ID "\",\"device\":\"" MUSE_CHAT_SPOKEN_DEVICE "\"," \
     "\"items\":[{\"type\":\"file\"," \
     "\"mime_type\":\"audio/wav\",\"filename\":\"voice_note.wav\",\"data_base64\":\""
 #define MUSE_HATCH_NOTE_TAIL "\"}]}"
