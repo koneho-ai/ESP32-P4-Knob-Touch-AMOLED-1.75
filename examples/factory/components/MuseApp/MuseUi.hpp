@@ -208,16 +208,6 @@ private:
     static constexpr int kGearPx = 40;
     static constexpr int kGearX = 315;
     static constexpr int kGearY = 40;
-    // Call button: 40x40 at top-left, mirroring the gear (centred
-    // (131, 60)), clear of the centred state label. A green phone glyph.
-    static constexpr int kCallBtnPx = 40;
-    // Push-to-talk mic button: 56x56, bottom-centre, above the hint
-    // (y=442); a big obvious TALK target.
-    static constexpr int kMicBtnPx = 56;
-    static constexpr int kMicBtnX = 205;
-    static constexpr int kMicBtnY = 380;
-    static constexpr int kCallBtnX = 111;
-    static constexpr int kCallBtnY = 40;
     static constexpr int kAnswerMs = 300;         // Muse making room for a reply, and back
     static constexpr uint32_t kToastMs = 1200;
     static constexpr float kHappySecs = 1.6f;     // SDK HAPPY_SECS
@@ -270,9 +260,6 @@ private:
     void updateShake();
     /* Show the caption scrim only while video is on and a caption shows. */
     void updateCaptionScrim();
-    /* TALK/STOP button: label and visibility follow the app state
-     * (TALK when idle, STOP while a turn runs, hidden in a call). */
-    void updateMicButton();
     void setMeterVisible(bool visible);
     void invalidateMeter();
     void moveAvatar(int px, int y);
@@ -287,8 +274,6 @@ private:
     static void avatarEventCallback(lv_event_t *event);
     static void imageEventCallback(lv_event_t *event);
     static void gearEventCallback(lv_event_t *event);
-    static void callButtonCallback(lv_event_t *event);
-    static void micButtonCallback(lv_event_t *event);
     static void avatarTapCallback(lv_event_t *event);
     static void moveAnimCallback(void *var, int32_t t);
 
@@ -296,9 +281,6 @@ private:
     lv_obj_t *_ring = nullptr;
     lv_obj_t *_avatar = nullptr;
     lv_obj_t *_video_bg = nullptr;   // full-screen video background (bottom layer)
-    lv_obj_t *_call_btn = nullptr;   // call button, top left
-    lv_obj_t *_mic_btn = nullptr;    // push-to-talk button, bottom centre
-    lv_obj_t *_mic_label = nullptr;  // its TALK/STOP label
     lv_obj_t *_caption_scrim = nullptr;   // dark scrim behind the caption, video only
     lv_obj_t *_gear = nullptr;   // settings entry, top right
     lv_obj_t *_image = nullptr;   // downloaded image overlay, over everything

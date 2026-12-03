@@ -561,42 +561,9 @@ bool MuseUi::create(
     lv_obj_add_event_cb(_gear, gearEventCallback, LV_EVENT_SHORT_CLICKED, this);
     lv_obj_add_event_cb(_gear, gearEventCallback, LV_EVENT_LONG_PRESSED, this);
 
-    // A call button in the top left, mirroring the gear: a green phone
-    // glyph in a dark-green circle. Tapping it starts (or ends) a call,
-    // the same action as the long-press off-avatar. Created before the
-    // image overlay, so a downloaded image covers it.
-    _call_btn = lv_obj_create(_root);
-    lv_obj_remove_style_all(_call_btn);
-    lv_obj_set_size(_call_btn, kCallBtnPx, kCallBtnPx);
-    lv_obj_set_pos(_call_btn, kCallBtnX, kCallBtnY);
-    lv_obj_set_style_bg_color(_call_btn, lv_color_hex(0x14532d), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(_call_btn, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_radius(_call_btn, kCallBtnPx / 2, LV_PART_MAIN);
-    lv_obj_add_flag(_call_btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_t *call_label = lv_label_create(_call_btn);
-    lv_label_set_text(call_label, LV_SYMBOL_CALL);
-    lv_obj_set_style_text_font(call_label, &lv_font_montserrat_24, LV_PART_MAIN);
-    lv_obj_set_style_text_color(call_label, lv_color_hex(0x4ade80), LV_PART_MAIN);
-    lv_obj_center(call_label);
-    lv_obj_add_event_cb(_call_btn, callButtonCallback, LV_EVENT_SHORT_CLICKED, this);
-
-    // Push-to-talk mic button: a big obvious TALK target at the
-    // bottom centre, above the hint. Tapping it does exactly what a tap
-    // on the avatar does (start/end a turn).
-    _mic_btn = lv_obj_create(_root);
-    lv_obj_remove_style_all(_mic_btn);
-    lv_obj_set_size(_mic_btn, kMicBtnPx, kMicBtnPx);
-    lv_obj_set_pos(_mic_btn, kMicBtnX, kMicBtnY);
-    lv_obj_set_style_bg_color(_mic_btn, lv_color_hex(0x7c3aed), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(_mic_btn, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_radius(_mic_btn, kMicBtnPx / 2, LV_PART_MAIN);
-    lv_obj_add_flag(_mic_btn, LV_OBJ_FLAG_CLICKABLE);
-    _mic_label = lv_label_create(_mic_btn);
-    lv_label_set_text(_mic_label, "TALK");
-    lv_obj_set_style_text_font(_mic_label, &lv_font_montserrat_16, LV_PART_MAIN);
-    lv_obj_set_style_text_color(_mic_label, lv_color_hex(0xffffff), LV_PART_MAIN);
-    lv_obj_center(_mic_label);
-    lv_obj_add_event_cb(_mic_btn, micButtonCallback, LV_EVENT_SHORT_CLICKED, this);
+    // The call button and the TALK button are gone (build #52): the PWR
+    // button does talk (hold) and calls (double tap) now, so the screen
+    // shows just the avatar plus the status text.
 
     // Text overlay (Link display.show_text): a full-screen black
     // container with a large centred wrapped label, over the avatar.
@@ -659,7 +626,6 @@ bool MuseUi::create(
     // never triggers.
     _imu_started = (imu_service_start() == ESP_OK);
     applyMode();
-    updateMicButton();
     updateTexts();
     if (_image_mutex) {
         xSemaphoreTake(_image_mutex, portMAX_DELAY);
@@ -721,9 +687,6 @@ void MuseUi::destroyView()
     _notify_dismiss_ctx = nullptr;
     _avatar = nullptr;
     _video_bg = nullptr;
-    _call_btn = nullptr;
-    _mic_btn = nullptr;
-    _mic_label = nullptr;
     _caption_scrim = nullptr;
     _gear = nullptr;
     _image = nullptr;
@@ -793,7 +756,6 @@ void MuseUi::setMode(Mode mode)
         }
     }
     applyMode();
-    updateMicButton();
 }
 
 void MuseUi::setWorking(bool working)
@@ -808,42 +770,7 @@ void MuseUi::setInCall(bool in_call)
     }
     _in_call = in_call;
     /* The video keeps playing during a call now (the user wants the
-     * video face, not the pixel avatar). Only the TALK button changes:
-     * it hides while a call is active. */
-    updateMicButton();
-}
-
-/* TALK/STOP button, contextual: TALK when idle, STOP while a turn is
- * running, hidden during a call and in states where no turn can start. */
-void MuseUi::updateMicButton()
-{
-    if (!_mic_btn || !_mic_label) {
-        return;
-    }
-    if (_in_call) {
-        lv_obj_add_flag(_mic_btn, LV_OBJ_FLAG_HIDDEN);
-        return;
-    }
-    const char *label = nullptr;
-    switch (_mode) {
-    case Mode::Ready:
-        label = "TALK";
-        break;
-    case Mode::Listening:
-    case Mode::Thinking:
-    case Mode::Speaking:
-        label = "STOP";
-        break;
-    default:
-        label = nullptr;   /* Busy/Offline/NotProvisioned/Error: hidden */
-        break;
-    }
-    if (!label) {
-        lv_obj_add_flag(_mic_btn, LV_OBJ_FLAG_HIDDEN);
-        return;
-    }
-    lv_label_set_text(_mic_label, label);
-    lv_obj_clear_flag(_mic_btn, LV_OBJ_FLAG_HIDDEN);
+     * video face, not the pixel avatar). */
 }
 
 void MuseUi::showVolume(int volume)
@@ -1179,7 +1106,7 @@ void MuseUi::qrEventCallback(lv_event_t *event)
         return;
     }
     // A tap dismisses the QR — and must not also reach the root's
-    // SHORT_CLICKED handler (which would start a talk): stop the event
+    // SHORT_CLICKED handler (pairing confirm / Error retry): stop the event
     // bubbling here, as the text tap does.
     lv_event_stop_bubbling(event);
     instance->hideQrLocked();
@@ -1314,7 +1241,7 @@ void MuseUi::textEventCallback(lv_event_t *event)
         return;
     }
     // A tap dismisses the text — and must not also reach the root's
-    // SHORT_CLICKED handler (which would start a talk): stop the event
+    // SHORT_CLICKED handler (pairing confirm / Error retry): stop the event
     // bubbling here, as the image tap does. While a notification is
     // showing, the tap dismisses the whole notification instead.
     lv_event_stop_bubbling(event);
@@ -1357,9 +1284,9 @@ void MuseUi::imageEventCallback(lv_event_t *event)
         return;
     }
     // A tap dismisses the image — and must not also reach the root's
-    // SHORT_CLICKED handler (which would start a talk): stop the event
+    // SHORT_CLICKED handler (pairing confirm / Error retry): stop the event
     // bubbling here. SHORT_CLICKED fires before CLICKED, so handling
-    // CLICKED (as the SDK does — its root has no SHORT_CLICKED talk)
+    // CLICKED (as the SDK does — its root has no SHORT_CLICKED action)
     // would be too late. A long press still bubbles to the root, where
     // it starts a call, and the call hides the image.
     lv_event_stop_bubbling(event);
@@ -1373,7 +1300,7 @@ void MuseUi::gearEventCallback(lv_event_t *event)
         return;
     }
     // Both the tap and the long press stop here: the gear must never
-    // reach the root's SHORT_CLICKED (talk) or LONG_PRESSED (call).
+    // reach the root's SHORT_CLICKED (pairing confirm) or LONG_PRESSED (call).
     lv_event_stop_bubbling(event);
     if (lv_event_get_code(event) == LV_EVENT_SHORT_CLICKED && instance->_settings_callback) {
         instance->_settings_callback(instance->_settings_context);
@@ -1381,47 +1308,10 @@ void MuseUi::gearEventCallback(lv_event_t *event)
 }
 
 /*
- * The call button (top left): a tap starts (or ends) a call, the same
- * action as the long-press off-avatar. Both the tap and the long press
- * stop here so the tap never also reaches the root's SHORT_CLICKED
- * (talk) and the long press never also reaches the root's LONG_PRESSED
- * (which would start a second call).
- */
-void MuseUi::callButtonCallback(lv_event_t *event)
-{
-    auto *instance = static_cast<MuseUi *>(lv_event_get_user_data(event));
-    if (!instance) {
-        return;
-    }
-    lv_event_stop_bubbling(event);
-    if (instance->_hold_callback) {
-        instance->_hold_callback(instance->_hold_context);
-    }
-}
-
-/*
- * The push-to-talk mic button: a tap does exactly what a tap on the
- * avatar does (start/end a turn). It stops here so the tap never also
- * reaches the root's SHORT_CLICKED (which would start a second turn).
- */
-void MuseUi::micButtonCallback(lv_event_t *event)
-{
-    auto *instance = static_cast<MuseUi *>(lv_event_get_user_data(event));
-    if (!instance) {
-        return;
-    }
-    lv_event_stop_bubbling(event);
-    if (instance->_action_callback) {
-        instance->_action_callback(instance->_action_context);
-    }
-}
-
-/*
  * Tap on the avatar: play a random expressive animation for ~2 s as
- * immediate feedback, then fall back to the normal state clip. This
- * does NOT stop bubbling: the tap must still reach the root's
- * SHORT_CLICKED so the turn starts. The pool is the expressive clips
- * only (no state clips, no sad).
+ * immediate feedback, then fall back to the normal state clip. The tap
+ * does nothing else now (tap-to-talk is gone; the PWR button talks).
+ * The pool is the expressive clips only (no state clips, no sad).
  */
 void MuseUi::avatarTapCallback(lv_event_t *event)
 {

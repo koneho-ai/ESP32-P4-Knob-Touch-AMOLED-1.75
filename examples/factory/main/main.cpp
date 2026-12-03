@@ -24,6 +24,7 @@
 #include "audio_service.h"
 #include "storage_service.h"
 #include "knob_service.h"
+#include "pwr_button_service.h"
 #include "bt_service.h"
 #include "haptic_service.h"
 #include "power_service.h"
@@ -147,6 +148,10 @@ extern "C" void app_main(void)
 
     /* Knob steps are delivered under the LVGL lock, so start them once LVGL runs */
     ESP_ERROR_CHECK(knob_service_init());
+
+    /* The PWR button (GPIO2) is watched the same way; gestures only reach
+     * a listener while the Muse app is visible. */
+    ESP_ERROR_CHECK(pwr_button_service_init());
 
     /* Configure GUI lock */
     LvLock::registerCallbacks([](int timeout_ms) {
