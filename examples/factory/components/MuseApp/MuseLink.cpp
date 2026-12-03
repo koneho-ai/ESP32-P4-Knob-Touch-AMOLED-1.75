@@ -39,6 +39,7 @@
 #include "haptic_service.h"
 #include "imu_service.h"
 #include "knob_service.h"
+#include "MuseApp.hpp"
 
 /* minimp3 symbols are renamed (muse_mp3dec_*) — see muse_chat_session.cpp:
  * the factory firmware also links esp_audio_codec, whose prebuilt MP3
@@ -1182,6 +1183,40 @@ cJSON *haptics_play_command(cJSON *params)
     return result;
 }
 
+// ---- avatar.emote ----
+//
+// Play one named mood clip on the avatar for a full loop, then fall
+// back to the mode clip (the idle pool in Ready). Reuses the tap
+// reaction's one-loop mechanism (MuseUi::playEmote arms it with the
+// named clip instead of a random one), so the avatar is never stuck
+// on the mood. The mood must be a clip on the SD card; an unknown
+// name or a missing file returns invalid_params with the valid list.
+cJSON *avatar_emote_command(cJSON *params)
+{
+    cJSON *mood = cJSON_GetObjectItem(params, "mood");
+    if (!cJSON_IsString(mood) || !mood->valuestring || !mood->valuestring[0]) {
+        return command_error("missing_param", "mood is required");
+    }
+    MuseApp *app = MuseApp::instance();
+    MuseUi *ui = app ? app->ui() : nullptr;
+    if (!ui) {
+        return command_error("unavailable", "the Muse app is not showing");
+    }
+    if (!ui->playEmote(mood->valuestring)) {
+        return command_error("invalid_params",
+                             "unknown mood (calm, confused, curious, determined, "
+                             "dizzy, drowsy, excited, gentle, happy, idle-blink, "
+                             "idle-breathe, idle-look, idle-sway, idle-wave, "
+                             "laughing, listening, playful, proud, sad, shy, "
+                             "sleepy, speaking, surprised, thinking, tickle, "
+                             "waking, working)");
+    }
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    cJSON_AddStringToObject(result, "mood", mood->valuestring);
+    return result;
+}
+
 // ---- voice.play_url ----
 //
 // Downloads an MP3 from a URL and plays it through the speaker. The
@@ -2191,6 +2226,9 @@ cJSON *MuseLink::commandCallback(
     }
     if (strcmp(command, "notify.dismiss") == 0) {
         return notify_dismiss_command();
+    }
+    if (strcmp(command, "avatar.emote") == 0) {
+        return avatar_emote_command(params);
     }
 
     // Not implemented via Link: device.list_vms / set_vm / reset_vm /
