@@ -1598,7 +1598,11 @@ bool voice_play_start(const char *url, noise_ctrl_session_generation_t session_g
     s_voice_play_stop.store(false);
     s_voice_play_user_stop.store(false);
     bool https = strncasecmp(url, "https://", 8) == 0;
-    size_t stack = https ? 8192 : 6144;   // TLS handshake runs on the task stack
+    // 2026-12-03: 8 KB overflowed — voice_play_task crashed with a stack
+    // protection fault on the first HTTPS play (TLS handshake + minimp3
+    // decode + resampling together exceed 8 KB). 16 KB for HTTPS, 12 KB
+    // for HTTP.
+    size_t stack = https ? 16384 : 12288;   // TLS handshake runs on the task stack
     size_t need = stack + (https ? 8 * 1024 : 6 * 1024) + 4 * 1024;
     size_t block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < need || block < stack) {
