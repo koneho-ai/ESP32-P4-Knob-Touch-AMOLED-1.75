@@ -884,8 +884,9 @@ void MuseApp::openWlanSettings()
     }
 }
 
-void MuseApp::knobCallback(int steps, void *user_ctx)
+void MuseApp::knobCallback(int steps, float speed_dps, void *user_ctx)
 {
+    (void)speed_dps;  // Exposed for future use (e.g. spin-speed volume scaling); volume stays steps * 5.
     auto *instance = static_cast<MuseApp *>(user_ctx);
     // Settings open: the knob scrolls the page (the Settings app's pattern).
     if (instance->_settings && instance->_settings->visible()) {

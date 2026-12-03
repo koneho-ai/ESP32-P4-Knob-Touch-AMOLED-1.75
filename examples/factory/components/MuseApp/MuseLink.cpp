@@ -517,8 +517,8 @@ cJSON *display_show_text_command(cJSON *params)
 // The board's live sensors, in the SDK's sensors.read shape (each
 // reading with a value and a unit; null when it has no reading). The
 // P4's sensors are the QMI8658 IMU (accel, gyro, temperature) and the
-// rotary knob (cumulative position since boot and the direction of the
-// last turn). The IMU only samples while the Muse app is visible
+// rotary knob (cumulative position since boot, the direction of the
+// last turn, and the instant speed of the last detent in detents/sec). The IMU only samples while the Muse app is visible
 // (MuseUi starts it), so its readings are null when the app is down.
 
 cJSON *sensors_read_command()
@@ -554,6 +554,7 @@ cJSON *sensors_read_command()
     cJSON *knob = cJSON_AddObjectToObject(payload, "knob");
     cJSON_AddNumberToObject(knob, "position", knob_service_position());
     cJSON_AddNumberToObject(knob, "direction", knob_service_last_direction());
+    cJSON_AddNumberToObject(knob, "speed_dps", knob_service_last_speed_dps());
     cJSON_AddStringToObject(knob, "unit", "steps");
     cJSON_AddBoolToObject(result, "ok", true);
     cJSON_AddItemToObject(result, "payload", payload);

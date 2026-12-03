@@ -88,7 +88,7 @@ namespace esp_brookesia::apps
         static void audio_fft_task(void *pvParameters);
         static void on_audio_preempt(audio_client_handle_t client, void *user_ctx);
         static void timer_cb(lv_timer_t *timer);
-        static void knob_cb(int steps, void *user_ctx);
+        static void knob_cb(int steps, float speed_dps, void *user_ctx);
         static void canvas_event_cb(lv_event_t *e);
 
         void createPageDots(lv_obj_t *parent);

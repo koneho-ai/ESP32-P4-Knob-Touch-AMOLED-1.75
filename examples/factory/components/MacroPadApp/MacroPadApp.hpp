@@ -123,7 +123,7 @@ private:
     static void uiTimerCallback(lv_timer_t *timer);
     static void uiKeyCallback(int index, void *ctx);
     static void uiReloadCallback(void *ctx);
-    static void knobCallback(int steps, void *user_ctx);
+    static void knobCallback(int steps, float speed_dps, void *user_ctx);
     static void storageCallback(storage_event_t event, void *user_ctx);
 };
 

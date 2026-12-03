@@ -204,7 +204,7 @@ void BtMusic::refresh_timer_cb(lv_timer_t *timer)
     static_cast<BtMusic *>(lv_timer_get_user_data(timer))->refresh(false);
 }
 
-void BtMusic::knob_cb(int steps, void *user_ctx)
+void BtMusic::knob_cb(int steps, float, void *user_ctx)
 {
     BtMusic *app = static_cast<BtMusic *>(user_ctx);
     if (!app || !app->_view.root()) {

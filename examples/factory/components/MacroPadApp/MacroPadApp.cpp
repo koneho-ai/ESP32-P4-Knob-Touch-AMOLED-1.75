@@ -564,7 +564,7 @@ void MacroPadApp::uiReloadCallback(void *ctx)
     static_cast<MacroPadApp *>(ctx)->onReloadPressed();
 }
 
-void MacroPadApp::knobCallback(int steps, void *user_ctx)
+void MacroPadApp::knobCallback(int steps, float, void *user_ctx)
 {
     // Runs in the knob task with the LVGL lock held: never block, never
     // touch LVGL or the config - just queue the turn.

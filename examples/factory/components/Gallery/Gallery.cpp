@@ -644,7 +644,7 @@ void Gallery::touch_event_cb(lv_event_t *e)
     }
 }
 
-void Gallery::knob_cb(int steps, void *user_ctx)
+void Gallery::knob_cb(int steps, float, void *user_ctx)
 {
     Gallery *app = static_cast<Gallery *>(user_ctx);
     if (app && app->_timer) {

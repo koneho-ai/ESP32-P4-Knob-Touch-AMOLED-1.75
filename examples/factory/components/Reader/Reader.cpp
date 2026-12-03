@@ -1104,7 +1104,7 @@ void Reader::shelf_button_cb(lv_event_t *e)
     static_cast<Reader *>(lv_event_get_user_data(e))->closeBook();
 }
 
-void Reader::knob_cb(int steps, void *user_ctx)
+void Reader::knob_cb(int steps, float, void *user_ctx)
 {
     Reader *app = static_cast<Reader *>(user_ctx);
     if (!app || !app->_timer) {

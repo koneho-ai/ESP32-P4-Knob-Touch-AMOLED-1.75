@@ -408,7 +408,7 @@ private:
     static void uiHoldCallback(void *context);
     static void uiSettingsCallback(void *context);
     static void audioPreemptCallback(audio_client_handle_t client, void *user_ctx);
-    static void knobCallback(int steps, void *user_ctx);
+    static void knobCallback(int steps, float speed_dps, void *user_ctx);
     static void pwrButtonCallback(pwr_button_event_t event, void *user_ctx);
     static MuseUi::Mode uiMode(State state);
     const char *hintText(State state);

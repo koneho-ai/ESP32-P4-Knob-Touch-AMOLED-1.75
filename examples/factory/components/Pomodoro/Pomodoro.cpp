@@ -266,7 +266,7 @@ void Pomodoro::timer_cb(lv_timer_t *timer)
 }
 
 // Stopped: the knob sets the length of the shown phase, a minute or a second per detent
-void Pomodoro::knob_cb(int steps, void *user_ctx)
+void Pomodoro::knob_cb(int steps, float, void *user_ctx)
 {
     Pomodoro *app = static_cast<Pomodoro *>(user_ctx);
     pomo_state_t state;

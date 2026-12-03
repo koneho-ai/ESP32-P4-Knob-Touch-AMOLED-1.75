@@ -1099,10 +1099,14 @@ static bool begin_call(uint32_t gen)
     s_bad_lines = s_bad_audio = s_dropped_audio = s_frames_out = 0;
     // The session_id routes the call to the gadget's dedicated side chat,
     // the same id text turns send; the admission event carries it too.
-    // 24 ("/voice/realtime?call_id=") + 36 (call id) + 12 ("&session_id=")
-    // + 36 (session id) + NUL = 109, so 128 leaves headroom.
+    // Build #59: the session_id is NOT in the realtime URL anymore. The
+    // realtime endpoint 500s on the unexpected query param (calls worked
+    // before #55 added it); the admission event still carries it, which
+    // is what routes the call's conversation to the side chat.
+    // 24 ("/voice/realtime?call_id=") + 36 (call id) + NUL = 61, so 128
+    // leaves headroom.
     char path[128];
-    snprintf(path, sizeof(path), "/voice/realtime?call_id=%s&session_id=%s", id, MUSE_GADGET_SESSION_ID);
+    snprintf(path, sizeof(path), "/voice/realtime?call_id=%s", id);
     s_media_id = muse_session_call_open(true, path, "application/x-ndjson; charset=utf-8", admission, false);
     if (!s_media_id) {
         take(muse_vc_call_lost(&s_call, now));

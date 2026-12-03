@@ -33,9 +33,8 @@ typedef struct {
     const char *periph_name;
     int8_t step;
     gpio_num_t gpio;
-    uint32_t last_edge_us;          // Time of the latest edge; guarded by s_pin_lock
-    bool settling;                  // An edge has not been confirmed yet; guarded by s_pin_lock
-    bool pressed;                   // Confirmed state, owned by the knob task
+    esp_timer_handle_t timer;   // One-shot settle timer; guarded by s_pin_lock
+    bool pending;               // A settle confirmation is in flight; guarded by s_pin_lock
 } knob_pin_t;
 
 typedef struct {
@@ -56,26 +55,75 @@ static portMUX_TYPE s_pin_lock = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_listeners_lock = portMUX_INITIALIZER_UNLOCKED;
 static knob_listener_t s_listeners[KNOB_MAX_LISTENERS];
 static int s_listener_count;
-/* Cumulative detents since boot, and the direction of the last turn
- * (+1 clockwise, -1 counter-clockwise, 0 none yet). Only the knob task
- * writes them (single writer); a 32-bit aligned read is atomic on this
- * core, so sensors.read can snapshot them without a lock. */
+/* Cumulative detents since boot, the direction of the last turn (+1 clockwise,
+ * -1 counter-clockwise, 0 none yet), and the instant speed of the last
+ * confirmed detent in detents per second. Only the settle timer callback
+ * writes them (single writer); a 32-bit aligned read is atomic on this core,
+ * so sensors.read and the getters can snapshot them without a lock. */
 static int s_position = 0;
 static int s_last_dir = 0;
+static float s_last_speed_dps = 0.0f;
+static int64_t s_prev_detent_us = 0;    // esp_timer time of the last confirmed detent
+/* Confirmed detents not yet delivered, and the speed of the most recent one.
+ * Written by the settle timer callback, drained by the knob task; guarded by
+ * s_pin_lock. */
+static int s_pending_steps = 0;
+static float s_pending_speed_dps = 0.0f;
 
-/* Every edge only restarts the settle time; the knob task decides once the level holds */
+/* A falling edge starts the settle timer; the timer callback below decides.
+ * esp_timer_start_once is IRAM and spinlock-only, so it is safe from ISR.
+ * The interrupt is falling-edge only (narrowed from both edges in init), so
+ * the ISR never needs to read the pin level. */
 static void IRAM_ATTR knob_isr(void *arg)
 {
     knob_pin_t *pin = (knob_pin_t *)arg;
-    const uint32_t now = (uint32_t)esp_timer_get_time();
     portENTER_CRITICAL_ISR(&s_pin_lock);
-    pin->last_edge_us = now;
-    pin->settling = true;
+    const bool start = !pin->pending;
+    if (start) {
+        pin->pending = true;
+    }
     portEXIT_CRITICAL_ISR(&s_pin_lock);
+    if (start && esp_timer_start_once(pin->timer, KNOB_SETTLE_US) != ESP_OK) {
+        // Timer already armed (should not happen while pending guards it);
+        // clear the flag so the next falling edge retries.
+        portENTER_CRITICAL_ISR(&s_pin_lock);
+        pin->pending = false;
+        portEXIT_CRITICAL_ISR(&s_pin_lock);
+    }
+}
 
-    BaseType_t woken = pdFALSE;
-    vTaskNotifyGiveFromISR(s_task, &woken);
-    portYIELD_FROM_ISR(woken);
+/* Runs in the esp_timer task 2 ms after a falling edge. A level that is still
+ * low is a real detent: count it here, where the display lock can never stall
+ * the counting. Bounce (<1 ms) and the opposite switch's brief touch on
+ * release (<1 ms) are already high again, so they are discarded. */
+static void knob_confirm_cb(void *arg)
+{
+    knob_pin_t *pin = (knob_pin_t *)arg;
+    const bool held = gpio_get_level(pin->gpio) == 0;
+    const int64_t now = esp_timer_get_time();
+    int steps = 0;
+    taskENTER_CRITICAL(&s_pin_lock);
+    pin->pending = false;
+    if (held) {
+        float speed_dps = 0.0f;
+        if (s_prev_detent_us != 0) {
+            const int64_t gap_us = now - s_prev_detent_us;
+            if (gap_us > 0) {
+                speed_dps = 1000000.0f / (float)gap_us;
+            }
+        }
+        s_prev_detent_us = now;
+        steps = pin->step;
+        s_position += steps;
+        s_last_dir = steps > 0 ? 1 : -1;
+        s_last_speed_dps = speed_dps;
+        s_pending_steps += steps;
+        s_pending_speed_dps = speed_dps;
+    }
+    taskEXIT_CRITICAL(&s_pin_lock);
+    if (steps != 0) {
+        (void)xTaskNotifyGive(s_task);
+    }
 }
 
 static bool top_listener(knob_listener_t *out)
@@ -89,75 +137,36 @@ static bool top_listener(knob_listener_t *out)
     return found;
 }
 
-static void deliver(int steps)
+static void deliver(int steps, float speed_dps)
 {
-    ESP_LOGI(TAG, "Knob %+d", steps);
+    ESP_LOGI(TAG, "Knob %+d (%.1f detents/s)", steps, (double)speed_dps);
     if (!board_display_lock(-1)) {
         return;
     }
     knob_listener_t listener;
     if (top_listener(&listener)) {
-        listener.cb(steps, listener.user_ctx);
+        listener.cb(steps, speed_dps, listener.user_ctx);
     }
     board_display_unlock();
-}
-
-/* Confirms pins whose level held for the settle time; returns the ticks until the next check */
-static TickType_t confirm_pins(int *steps)
-{
-    uint32_t wait_us = UINT32_MAX;
-    for (size_t i = 0; i < KNOB_PIN_COUNT; i++) {
-        knob_pin_t *pin = &s_pins[i];
-        taskENTER_CRITICAL(&s_pin_lock);
-        const bool settling = pin->settling;
-        const uint32_t now = (uint32_t)esp_timer_get_time();
-        const uint32_t held_us = now - pin->last_edge_us;  // Wraps safely every 71 minutes
-        const bool ready = settling && held_us >= KNOB_SETTLE_US;
-        bool pressed = false;
-        if (ready) {
-            pin->settling = false;
-            // Keep the stability decision and GPIO confirmation in the same
-            // critical section as the ISR's latest-edge update.
-            pressed = gpio_get_level(pin->gpio) == 0;
-        }
-        taskEXIT_CRITICAL(&s_pin_lock);
-
-        if (settling && !ready) {
-            const uint32_t left = KNOB_SETTLE_US - held_us;
-            wait_us = (left < wait_us) ? left : wait_us;
-            continue;
-        }
-        if (!ready) {
-            continue;
-        }
-        // A detent pulls its switch low; it counts once, when it is first held down
-        if (pressed && !pin->pressed) {
-            *steps += pin->step;
-        }
-        pin->pressed = pressed;
-    }
-    if (wait_us == UINT32_MAX) {
-        return portMAX_DELAY;
-    }
-    const TickType_t ticks = pdMS_TO_TICKS((wait_us + 999) / 1000);
-    return ticks > 0 ? ticks : 1;
 }
 
 static void knob_task(void *arg)
 {
     (void)arg;
-    TickType_t wait = portMAX_DELAY;
     while (true) {
-        ulTaskNotifyTake(pdTRUE, wait);
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         int steps = 0;
-        wait = confirm_pins(&steps);
+        float speed_dps = 0.0f;
+        taskENTER_CRITICAL(&s_pin_lock);
+        steps = s_pending_steps;
+        speed_dps = s_pending_speed_dps;
+        s_pending_steps = 0;
+        taskEXIT_CRITICAL(&s_pin_lock);
         // Detents confirmed together, or while the UI was busy, arrive as one movement
         if (steps != 0) {
             // Clicks for every detent, whoever listens, before waiting for the UI
             haptic_knob_tick();
-            s_position += steps;
-            s_last_dir = steps > 0 ? 1 : -1;
-            deliver(steps);
+            deliver(steps, speed_dps);
         }
     }
 }
@@ -169,12 +178,23 @@ esp_err_t knob_service_init(void)
     }
 
     for (size_t i = 0; i < KNOB_PIN_COUNT; i++) {
-        // The Board Manager configured the pin as a pulled-up input interrupting on both edges
+        // The Board Manager configured the pin as a pulled-up input; the knob
+        // service narrows the interrupt to the falling edge (press) only, so
+        // the ISR never has to read the pin level.
         periph_gpio_handle_t *handle = NULL;
         ESP_RETURN_ON_ERROR(esp_board_periph_ref_handle(s_pins[i].periph_name, (void **)&handle), TAG,
                             "%s missing", s_pins[i].periph_name);
         s_pins[i].gpio = handle->gpio_num;
-        s_pins[i].pressed = gpio_get_level(s_pins[i].gpio) == 0;
+        ESP_RETURN_ON_ERROR(gpio_set_intr_type(s_pins[i].gpio, GPIO_INTR_NEGEDGE), TAG,
+                            "Set GPIO%d intr type failed", (int)s_pins[i].gpio);
+        const esp_timer_create_args_t timer_args = {
+            .callback = knob_confirm_cb,
+            .arg = &s_pins[i],
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = s_pins[i].periph_name,
+        };
+        ESP_RETURN_ON_ERROR(esp_timer_create(&timer_args, &s_pins[i].timer), TAG,
+                            "Create %s timer failed", s_pins[i].periph_name);
     }
 
     ESP_RETURN_ON_FALSE(xTaskCreate(knob_task, "knob", KNOB_TASK_STACK, NULL, KNOB_TASK_PRIORITY, &s_task) == pdPASS,
@@ -230,4 +250,9 @@ int knob_service_position(void)
 int knob_service_last_direction(void)
 {
     return s_last_dir;
+}
+
+float knob_service_last_speed_dps(void)
+{
+    return s_last_speed_dps;
 }

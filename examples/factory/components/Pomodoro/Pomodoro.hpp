@@ -58,7 +58,7 @@ private:
     void refresh(void);
 
     static void timer_cb(lv_timer_t *timer);
-    static void knob_cb(int steps, void *user_ctx);
+    static void knob_cb(int steps, float speed_dps, void *user_ctx);
     static void chip_event_cb(lv_event_t *e);
     static void control_event_cb(lv_event_t *e);
     static void time_event_cb(lv_event_t *e);

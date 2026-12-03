@@ -794,7 +794,7 @@ void XiaozhiApp::openWlanSettings()
     }
 }
 
-void XiaozhiApp::knobCallback(int steps, void *user_ctx)
+void XiaozhiApp::knobCallback(int steps, float, void *user_ctx)
 {
     auto *instance = static_cast<XiaozhiApp *>(user_ctx);
     const int volume = audio_service_get_volume() + steps * VOLUME_STEP;

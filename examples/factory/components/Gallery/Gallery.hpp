@@ -129,7 +129,7 @@ private:
     static void timer_cb(lv_timer_t *timer);
     static void tap_timer_cb(lv_timer_t *timer);
     static void touch_event_cb(lv_event_t *e);
-    static void knob_cb(int steps, void *user_ctx);
+    static void knob_cb(int steps, float speed_dps, void *user_ctx);
     static void storage_event_cb(storage_event_t event, void *user_ctx);
     static void slide_done_cb(lv_anim_t *anim);
 };
