@@ -1407,10 +1407,9 @@ static cJSON *row_params(void) {
     cJSON_AddStringToObject(top_param, "type", "integer");
     cJSON_AddStringToObject(top_param, "description",
 #if CONFIG_HOMEHUB_LED_BACKEND_MUSE
-                            "Row to draw the top of the image at; by default a JPEG "
-                            "is centred down the screen and raw data starts at 0.");
+                            "Top row of the image; JPEG centred by default, raw data at 0.");
 #else
-                            "Row to draw the top of the image at; default 0.");
+                            "Top row of the image; default 0.");
 #endif
     cJSON_AddItemToObject(optional, "row", top_param);
     return optional;
@@ -1477,10 +1476,8 @@ static char *build_register_json(void) {
 
     cJSON *commands = cJSON_CreateObject();
     add_command(commands, "device.health",
-                "Report Link health: battery level (percent), voltage, whether "
-                "it is charging or on USB power (each null if not measurable), "
-                "and connectivity_events, recent Wi-Fi, session and tunnel "
-                "outages with causes",
+                "Report Link health: battery, voltage, charging state, and "
+                "recent Wi-Fi, session and tunnel outages.",
                 nullptr, nullptr);
     add_command(commands, "device.guide",
                 "This device's usage guide (Markdown): what it is, its "
@@ -1491,15 +1488,13 @@ static char *build_register_json(void) {
                 , nullptr, nullptr);
     add_command(commands, "device.reboot",
                 "Reboot the board. Answers {ok:true} first, then restarts "
-                "after a short delay; the reply may or may not arrive "
-                "before the reboot.",
+                "after a short delay.",
                 nullptr, nullptr);
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "device.reboot"), "timeout_ms", 10000);
     add_command(commands, "device.info",
-                "Report the board's current state: the app in the "
-                "foreground, firmware version, uptime, Wi-Fi network and "
-                "IP, SD card free and total space, and free heap and PSRAM.",
+                "Board state: foreground app, version, uptime, Wi-Fi and "
+                "IP, SD space, free heap and PSRAM.",
                 nullptr, nullptr);
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "device.info"), "timeout_ms", 10000);
@@ -1525,71 +1520,15 @@ static char *build_register_json(void) {
 #else
         bool inks4 = false;
 #endif
-        char desc[1536];
+        char desc[256];
         snprintf(desc, sizeof(desc),
-                 "Download an image and draw it on the %dx%d %s. Takes a "
-                 "baseline "
-                 "(not progressive) JPEG, shrunk 1/2, 1/4 or 1/8 on the "
-                 "device if needed and centred across, or raw RGB565 (high "
-                 "byte first, %d bytes per row).%s Plain http:// uses the least "
-                 "device memory. Replies when the image is drawn. Hides the "
-#if CONFIG_HOMEHUB_LED_BACKEND_MUSE
-                 "avatar until display.show_animation, a tap or the talk button. "
-                 "Some Muse screens are round and cut off the corners, so keep "
-                 "the subject in the middle. A JPEG as large as the screen "
-                 "looks best.",
-#else
-                 "%s until display.show_animation.",
-#endif
+                 "Draw an image from a URL on the %dx%d %s. Baseline JPEG or raw RGB565.",
                  disp_w, disp_h,
-                 mono ? "black and white e-paper screen, 1 bit per pixel"
-                 : inks4 ? "four-colour e-paper screen, 2 bits per pixel"
-                 : bits == 4 ? "six-colour e-paper screen (E Ink Spectra 6), "
-                               "4 bits per pixel"
-                             : bits == 2 ? "four-level grayscale e-paper screen, 2 bits per pixel"
-                                         : "colour screen, 16 bits per pixel (RGB565)",
-                 disp_w * 2,
-                 mono ? " The screen has no gray or colour: the device "
-                        "dithers them to black and white dots, so photos "
-                        "look grainy, and text and line art are sharpest "
-                        "in pure black and white (#000000 and #ffffff are "
-                        "shown exactly). It refreshes once the whole image "
-                        "is in, taking about 2 s and flashing, so send one "
-                        "whole screen rather than several parts. The image "
-                        "stays on screen without power."
-                 : inks4 ? " The screen has only four inks: black #000000, "
-                               "white #ffffff, yellow #ffff00 and red #ff0000, "
-                               "shown exactly. There is no green or blue ink: "
-                               "saturated greens and blues come out nearly "
-                               "black. The device dithers every other "
-                               "colour and gray to dots of these, so photos "
-                               "look grainy and muted, and text, charts and "
-                               "flat artwork are sharpest drawn in those four "
-                               "colours only. It refreshes once the whole image "
-                               "is in, taking 9 to 20 s and flashing, so send "
-                               "one whole screen rather than several parts. "
-                               "The image stays on screen without power."
-                 : bits == 4 ? " The screen has only six inks: black #000000, "
-                               "white #ffffff, yellow #ffff00, red #ff0000, "
-                               "blue #0000ff and green #00ff00, shown exactly. "
-                               "The device dithers every other colour and gray "
-                               "to dots of these, so photos look grainy and "
-                               "muted, and text, charts and flat artwork are "
-                               "sharpest drawn in those six colours only. It "
-                               "refreshes once the whole image is in, taking "
-                               "about 30 s and flashing, so send one whole "
-                               "screen rather than several parts, at most "
-                               "about once a minute. The image stays on "
-                               "screen without power."
-                             : bits == 2 ? " Images are quantized to four gray levels. "
-                                           "The panel refreshes the whole image at once and retains "
-                                           "it without power; send one whole screen rather than "
-                                           "several parts."
-                                         : ""
-#if !CONFIG_HOMEHUB_LED_BACKEND_MUSE
-                 , epaper ? "status screen" : "animation"
-#endif
-                 );
+                 mono ? "black and white e-paper screen"
+                 : inks4 ? "four-colour e-paper screen"
+                 : bits == 4 ? "six-colour e-paper screen"
+                 : bits == 2 ? "four-level grayscale e-paper screen"
+                 : "colour screen (RGB565)");
         cJSON *url_required = cJSON_CreateObject();
         cJSON_AddItemToObject(url_required, "url",
                               string_param("http:// or https:// URL of the image."));
@@ -1601,16 +1540,11 @@ static char *build_register_json(void) {
             bits == 4 ? 120000 : 60000);
         cJSON *path_required = cJSON_CreateObject();
         cJSON_AddItemToObject(path_required, "path",
-                              string_param("Path of the image file on this VM, relative, "
-                                           "as the VM's file API takes it, e.g. "
-                                           "workspace/picture.jpg."));
+                              string_param("Image path on this VM, relative, "
+                                           "e.g. workspace/picture.jpg."));
         add_command(commands, "display.draw_file",
-                    "Draw an image file from this VM on the screen. The same as "
-                    "display.draw_url, with the same image formats and screen, "
-                    "but takes a path on the VM instead of a URL: the device "
-                    "reads the file over its connection to the VM, so the file "
-                    "need not be on the internet. Replies when the image is "
-                    "drawn.",
+                    "Draw an image file from this VM. Same as "
+                    "display.draw_url, but takes a VM path, not a URL.",
                     path_required, row_params());
         cJSON_AddNumberToObject(
             cJSON_GetObjectItem(commands, "display.draw_file"), "timeout_ms",
@@ -1628,14 +1562,12 @@ static char *build_register_json(void) {
         cJSON *duration_param = cJSON_CreateObject();
         cJSON_AddStringToObject(duration_param, "type", "integer");
         cJSON_AddStringToObject(duration_param, "description",
-                                "How long to show the text, in milliseconds; "
-                                "0 (the default) shows it until a tap or "
-                                "display.show_animation dismisses it.");
+                                "Show for this many ms; 0 (default) stays "
+                                "until tapped.");
         cJSON_AddItemToObject(text_optional, "duration_ms", duration_param);
         add_command(commands, "display.show_text",
-                    "Show text on the screen, large and readable, centred "
-                    "and wrapped. Hides the avatar until a tap, "
-                    "display.show_animation, or the duration runs out.",
+                    "Show large centred wrapped text. Hides the avatar "
+                    "until a tap, show_animation, or the duration ends.",
                     text_required, text_optional);
         cJSON_AddNumberToObject(
             cJSON_GetObjectItem(commands, "display.show_text"), "timeout_ms", 10000);
@@ -1643,8 +1575,8 @@ static char *build_register_json(void) {
         cJSON *brightness_param = cJSON_CreateObject();
         cJSON_AddStringToObject(brightness_param, "type", "integer");
         cJSON_AddStringToObject(brightness_param, "description",
-                                "Display brightness, 0 (dimmest) to 100 "
-                                "(full); kept across restarts.");
+                                "Brightness 0 (dimmest) to 100 (full); kept "
+                                "across restarts.");
         cJSON_AddItemToObject(brightness_optional, "brightness", brightness_param);
         add_command(commands, "display.set_brightness",
                     "Set the display brightness. Without brightness, "
@@ -1653,15 +1585,14 @@ static char *build_register_json(void) {
         cJSON_AddNumberToObject(
             cJSON_GetObjectItem(commands, "display.set_brightness"), "timeout_ms", 10000);
         add_command(commands, "display.sleep",
-                    "Turn the screen off (the app keeps running; only the "
-                    "display goes dark). Safe to call repeatedly.",
+                    "Turn the screen off (app keeps running). Safe to "
+                    "repeat.",
                     nullptr, nullptr);
         cJSON_AddNumberToObject(
             cJSON_GetObjectItem(commands, "display.sleep"), "timeout_ms", 10000);
         add_command(commands, "display.wake",
-                    "Turn the screen back on, restoring the brightness "
-                    "that was active before display.sleep. Safe to call "
-                    "repeatedly.",
+                    "Turn the screen back on, restoring the pre-sleep "
+                    "brightness.",
                     nullptr, nullptr);
         cJSON_AddNumberToObject(
             cJSON_GetObjectItem(commands, "display.wake"), "timeout_ms", 10000);
@@ -1669,9 +1600,8 @@ static char *build_register_json(void) {
         cJSON_AddItemToObject(qr_required, "text",
                               string_param("URL or text to encode in the QR code."));
         add_command(commands, "display.show_qr",
-                    "Show a QR code for the text on the screen, large "
-                    "enough to scan. Hides the avatar until a tap or "
-                    "display.show_animation dismisses it.",
+                    "Show a QR code for the text, large enough to scan. "
+                    "Hides the avatar until tapped or show_animation.",
                     qr_required, nullptr);
         cJSON_AddNumberToObject(
             cJSON_GetObjectItem(commands, "display.show_qr"), "timeout_ms", 10000);
@@ -1685,15 +1615,11 @@ static char *build_register_json(void) {
     cJSON_AddItemToObject(dl_required, "url",
                           string_param("http:// or https:// URL of the file."));
     cJSON_AddItemToObject(dl_required, "name",
-                          string_param("File name, 1-32 chars of A-Za-z0-9_; "
-                                       "saved as /sdcard/avatar/<name>.avi."));
+                          string_param("1-32 chars A-Za-z0-9_; saved as "
+                                       "/sdcard/avatar/<name>.avi."));
     add_command(commands, "file.download",
-                "Download a file from a URL to the SD card avatar folder. "
-                "One download at a time; a second call while one is running "
-                "is rejected. The file is written to a temp file and renamed "
-                "over /sdcard/avatar/<name>.avi only on success, so a failed "
-                "download leaves the existing clip untouched. Replies when "
-                "the download finishes.",
+                "Download a file to /sdcard/avatar/<name>.avi. One at a "
+                "time; failures leave the existing clip untouched.",
                 dl_required, nullptr);
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "file.download"), "timeout_ms", 150000);
@@ -1701,53 +1627,46 @@ static char *build_register_json(void) {
     // SD card text files (configs, logs). Text only, 64 KB cap.
     cJSON *read_required = cJSON_CreateObject();
     cJSON_AddItemToObject(read_required, "path",
-                          string_param("Path of the file on the SD card, "
-                                       "under /sdcard/, e.g. "
+                          string_param("File under /sdcard/, e.g. "
                                        "/sdcard/macropad/config.json."));
     add_command(commands, "file.read",
-                "Read a text file from the SD card. Files larger than 64 KB "
-                "or that are not valid UTF-8 text are rejected, not "
-                "truncated. For configs, logs and small text files, not "
-                "for .avi clips.",
+                "Read a text file from the SD card. Over 64 KB or non-UTF-8 "
+                "is rejected. For configs/logs, not .avi clips.",
                 read_required, nullptr);
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "file.read"), "timeout_ms", 30000);
     cJSON *write_required = cJSON_CreateObject();
     cJSON_AddItemToObject(write_required, "path",
-                          string_param("Path of the file on the SD card, "
-                                       "under /sdcard/. Parent directories "
-                                       "are created as needed."));
+                          string_param("File under /sdcard/; parent "
+                                       "directories are created as needed."));
     cJSON_AddItemToObject(write_required, "content",
                           string_param("Text to write to the file."));
     cJSON *write_optional = cJSON_CreateObject();
     cJSON *append_param = cJSON_CreateObject();
     cJSON_AddStringToObject(append_param, "type", "boolean");
     cJSON_AddStringToObject(append_param, "description",
-                            "Append to the file instead of overwriting it; "
-                            "default false.");
+                            "Append instead of overwriting; default false.");
     cJSON_AddItemToObject(write_optional, "append", append_param);
     add_command(commands, "file.write",
-                "Write text to a file on the SD card, creating parent "
-                "directories as needed. Overwrites unless append is true. "
-                "Content larger than 64 KB is rejected.",
+                "Write text to a file on the SD card (parent dirs created). "
+                "Overwrites unless append; over 64 KB rejected.",
                 write_required, write_optional);
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "file.write"), "timeout_ms", 30000);
     cJSON *list_required = cJSON_CreateObject();
     cJSON_AddItemToObject(list_required, "path",
-                          string_param("Directory on the SD card, under "
-                                       "/sdcard/, e.g. /sdcard/avatar/."));
+                          string_param("Directory under /sdcard/, e.g. "
+                                       "/sdcard/avatar/."));
     add_command(commands, "file.list",
-                "List the files in a directory on the SD card, with sizes. "
-                "At most 200 entries, sorted by name; a truncated flag "
-                "says when there are more.",
+                "List files in a directory on the SD card, with sizes. At "
+                "most 200 entries, sorted by name.",
                 list_required, nullptr);
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "file.list"), "timeout_ms", 30000);
     cJSON *delete_required = cJSON_CreateObject();
     cJSON_AddItemToObject(delete_required, "path",
-                          string_param("File or empty directory on the SD "
-                                       "card, under /sdcard/."));
+                          string_param("File or empty directory under "
+                                       "/sdcard/."));
     add_command(commands, "file.delete",
                 "Delete a file from the SD card, or an empty directory. A "
                 "non-empty directory is refused.",
@@ -1774,42 +1693,33 @@ static char *build_register_json(void) {
                             "Override the preset's on-time, in milliseconds.");
     cJSON_AddItemToObject(haptic_optional, "duration_ms", haptic_duration);
     add_command(commands, "haptics.play",
-                "Vibrate the haptic motor with a preset: tap (short light "
-                "tap), pulse (single medium pulse), long (long vibration), "
-                "double (two pulses), triple (three pulses), soft (gentle "
-                "short buzz), strong (strong long buzz).",
+                "Vibrate the haptic motor. Presets: tap, pulse, long, "
+                "double, triple, soft, strong.",
                 haptic_required, haptic_optional);
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "haptics.play"), "timeout_ms", 10000);
     cJSON *notify_required = cJSON_CreateObject();
     cJSON_AddItemToObject(notify_required, "preset",
-                          string_param("info, normal, urgent, or critical."));
+                          string_param("info, normal, urgent, critical — "
+                                       "rising urgency."));
     cJSON *notify_optional = cJSON_CreateObject();
     cJSON_AddItemToObject(notify_optional, "text",
                           string_param("Message to show on screen."));
     cJSON *notify_dismiss = cJSON_CreateObject();
     cJSON_AddStringToObject(notify_dismiss, "type", "integer");
     cJSON_AddStringToObject(notify_dismiss, "description",
-                            "Auto-dismiss after this many milliseconds; 0 "
-                            "(the default) stays until tapped.");
+                            "Auto-dismiss after this many ms; 0 = until "
+                            "tapped.");
     cJSON_AddItemToObject(notify_optional, "dismiss_after_ms", notify_dismiss);
     add_command(commands, "notify.alert",
-                "Show a notification: haptics + a tone + a coloured ring "
-                "at the screen edge, with an optional message. info is a "
-                "soft tap, a single chime and a steady cyan ring; normal a "
-                "medium pulse, a two-note chime and a steady green ring; "
-                "urgent a double pulse, a rising three-note tone and a "
-                "pulsing orange ring; critical a repeating triple buzz, a "
-                "repeating alarm tone and a rapidly flashing red ring. A "
-                "tap always dismisses it; dismiss_after_ms auto-dismisses "
-                "after that time (0 = until tapped).",
+                "Show a notification: haptics + tone + coloured ring at "
+                "the screen edge.",
                 notify_required, notify_optional);
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "notify.alert"), "timeout_ms", 10000);
     add_command(commands, "notify.dismiss",
-                "Clear the notification currently showing (ring, sound "
-                "and haptics stop, the avatar comes back). Returns "
-                "dismissed false when nothing was showing.",
+                "Clear the notification showing now. Returns dismissed "
+                "false when nothing was showing.",
                 nullptr, nullptr);
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "notify.dismiss"), "timeout_ms", 10000);
@@ -1834,16 +1744,14 @@ static char *build_register_json(void) {
                           string_param("http:// or https:// URL of an MP3 "
                                        "audio file."));
     add_command(commands, "voice.play_url",
-                "Download an MP3 from a URL and play it through the "
-                "speaker. One playback at a time; a second call while one "
-                "is playing is rejected. Replies when playback finishes.",
+                "Download an MP3 from a URL and play it. One at a time; "
+                "replies when playback finishes.",
                 play_required, nullptr);
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "voice.play_url"), "timeout_ms", 150000);
     add_command(commands, "voice.stop",
-                "Stop a voice.play_url playback in progress. Returns "
-                "stopped true when something was playing, false when "
-                "nothing was.",
+                "Stop a voice.play_url playback. Returns stopped true when "
+                "something was playing.",
                 nullptr, nullptr);
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "voice.stop"), "timeout_ms", 10000);
@@ -1878,19 +1786,14 @@ static char *build_register_json(void) {
     // (cumulative position since boot, direction of the last turn).
     // Unconditional: none of the air-sensor blocks above apply to the P4.
     add_command(commands, "sensors.read",
-                "Read the board's sensors: the accelerometer (x, y, z in g), "
-                "the gyroscope (x, y, z in deg/s), the sensor temperature, "
-                "and the rotary knob (cumulative position in steps since "
-                "boot, direction of the last turn). A sensor with no "
-                "reading is null.",
+                "Read the sensors: accelerometer (g), gyroscope (deg/s), "
+                "temperature, and the knob (position in steps).",
                 nullptr, nullptr);
 
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     add_command(commands, "wakeword.disable",
-                "Turn off hands-free \"Hey Muse\" listening at once, ending any "
-                "hands-free voice note in progress. Only someone at the device "
-                "can turn it back on. Kept across restarts. Returns enabled and "
-                "listening (both false).",
+                "Turn off hands-free \"Hey Muse\" listening. Only someone "
+                "at the device can turn it back on.",
                 nullptr, nullptr);
 #endif
 
