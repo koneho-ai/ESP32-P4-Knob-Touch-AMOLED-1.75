@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "audio_service.c" "bt_service.c" "haptic_service.c" "imu_service.c" "knob_service.c" "power_service.c" "storage_service.c"
+    SRCS "audio_service.c" "bt_service.c" "haptic_service.c" "imu_service.c" "knob_service.c" "power_service.c" "pwr_button_service.c" "storage_service.c"
          "time_service.c" "usb_service.c" "wifi_service.c" "usb/usb_descriptors.c"
     INCLUDE_DIRS "include"
     PRIV_INCLUDE_DIRS "usb"

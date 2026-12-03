@@ -20,6 +20,7 @@
 #include "esp_timer.h"
 #include "identity.h"
 #include "knob_service.h"
+#include "pwr_button_service.h"
 #include "muse_ble_pairing.h"
 #include "muse_credentials.h"
 #include "muse_provisioning.h"
@@ -262,6 +263,7 @@ bool MuseApp::run()
     createUi();
     _visible.store(true);
     knob_service_attach(knobCallback, this);
+    pwr_button_service_attach(pwrButtonCallback, this);
     updateNetworkState();
     ControlEvent event = {};
     event.type = ControlEventType::AppVisible;
@@ -283,6 +285,7 @@ bool MuseApp::back()
     }
     _visible.store(false);
     knob_service_detach(knobCallback, this);
+    pwr_button_service_detach(pwrButtonCallback, this);
     postAppHidden();
     return notifyCoreClosed();
 }
@@ -291,6 +294,7 @@ bool MuseApp::close()
 {
     _visible.store(false);
     knob_service_detach(knobCallback, this);
+    pwr_button_service_detach(pwrButtonCallback, this);
     postAppHidden();
     destroyUi();
     return true;
@@ -590,6 +594,7 @@ bool MuseApp::pause()
 {
     _visible.store(false);
     knob_service_detach(knobCallback, this);
+    pwr_button_service_detach(pwrButtonCallback, this);
     postAppHidden();
     if (_ui_timer) {
         lv_timer_pause(_ui_timer);
@@ -605,6 +610,7 @@ bool MuseApp::resume()
     _visible.store(true);
     _offline_since = 0;
     knob_service_attach(knobCallback, this);
+    pwr_button_service_attach(pwrButtonCallback, this);
     if (_ui_timer) {
         lv_timer_resume(_ui_timer);
     }
@@ -889,6 +895,26 @@ void MuseApp::knobCallback(int steps, void *user_ctx)
         instance->_ui->showToast(text);
         instance->_ui->showVolume(audio_service_get_volume());
     }
+}
+
+void MuseApp::pwrButtonCallback(pwr_button_event_t event, void *user_ctx)
+{
+    auto *instance = static_cast<MuseApp *>(user_ctx);
+    // Runs in the button task: post to the control queue (non-blocking)
+    // and let the control task do the state work.
+    ControlEvent control = {};
+    switch (event) {
+    case PWR_BUTTON_HOLD_START:
+        control.type = ControlEventType::PwrTalkStart;
+        break;
+    case PWR_BUTTON_HOLD_END:
+        control.type = ControlEventType::PwrTalkEnd;
+        break;
+    case PWR_BUTTON_DOUBLE_TAP:
+        control.type = ControlEventType::PwrCallToggle;
+        break;
+    }
+    instance->postControlEventNowait(control);
 }
 
 void MuseApp::setState(State state)
@@ -1208,37 +1234,13 @@ void MuseApp::handleControlEvent(const ControlEvent &event)
         }
         break;
     case ControlEventType::ActionPressed: {
-        // A real press: report it to the wake word core (a press cancels
-        // an armed wake and takes over an open capture). The down/up pair
-        // brackets the whole handler, so a quick tap lands as both edges
-        // on one tick and a press straddling ticks still converts.
-        muse_wakeword_note_ptt(true);
+        // Tap-to-talk is gone: the PWR button does talk (hold) and calls
+        // (double tap) now. A tap only confirms pairing or retries from
+        // Error; in a live state it does nothing. Pairing confirm stays
+        // on tap because it is the only confirm path (there is no button
+        // for it), and the prompt says "Tap to confirm".
         State state = _state.load();
-        switch (state) {
-        case State::Ready:
-            startTurn();
-            break;
-        case State::CallConnecting:
-            // Tapping while a call sets up cancels it.
-            requestCallEnd();
-            break;
-        case State::Listening:
-            if (_in_call.load()) {
-                requestCallEnd();
-            } else {
-                endTurn();
-            }
-            break;
-        case State::Thinking:
-        case State::Speaking:
-            if (_in_call.load()) {
-                requestCallEnd();
-            } else {
-                cancelTurn();
-                setState(State::Ready);
-            }
-            break;
-        case State::Error:
+        if (state == State::Error) {
             _next_retry_tick = 0;  // Retry now instead of waiting for the timer.
             if (_token_error.load()) {
                 startTokenRefresh();
@@ -1246,8 +1248,7 @@ void MuseApp::handleControlEvent(const ControlEvent &event)
                 setState(State::Connecting);
                 _client->testConnection();
             }
-            break;
-        case State::NotProvisioned:
+        } else if (state == State::NotProvisioned) {
             if (_confirm_pending.load()) {
                 if (muse_ble_pairing_confirm()) {
                     _confirm_pending.store(false);
@@ -1259,17 +1260,35 @@ void MuseApp::handleControlEvent(const ControlEvent &event)
             } else {
                 showToastSoon("Pair in the Muse app");
             }
-            break;
-        default:
-            break;
         }
-        muse_wakeword_note_ptt(false);
         break;
     }
     case ControlEventType::TurnHeard:
         setChatMessage("user", event.text);
         break;
     case ControlEventType::HoldPressed:
+        if (_state.load() == State::Ready) {
+            startCall();
+        } else if (_in_call.load()) {
+            requestCallEnd();
+        }
+        break;
+    case ControlEventType::PwrTalkStart:
+        // Hold-to-talk: explicit edges, not a toggle. A release after an
+        // auto-ended turn must not do anything, so PwrTalkEnd checks the
+        // state instead of toggling.
+        if (_state.load() == State::Ready) {
+            muse_wakeword_note_ptt(true);
+            startTurn();
+        }
+        break;
+    case ControlEventType::PwrTalkEnd:
+        if (_state.load() == State::Listening && !_in_call.load()) {
+            endTurn();
+        }
+        muse_wakeword_note_ptt(false);
+        break;
+    case ControlEventType::PwrCallToggle:
         if (_state.load() == State::Ready) {
             startCall();
         } else if (_in_call.load()) {

@@ -13,6 +13,7 @@
 #include "esp_ae_rate_cvt.h"
 #include "esp_event.h"
 #include "audio_service.h"
+#include "pwr_button_service.h"
 #include "muse_ble_pairing.h"
 #include "MuseClient.hpp"
 #include "MuseLink.hpp"
@@ -112,6 +113,9 @@ private:
         NetworkChanged,
         ActionPressed,
         HoldPressed,    // Long press outside the avatar: start/hang up a call
+        PwrTalkStart,   // PWR button held 250 ms: start a turn from Ready
+        PwrTalkEnd,     // PWR button released after a hold: end the turn
+        PwrCallToggle,  // PWR button double-tapped: start/hang up a call
         TurnHeard,
         TurnReply,
         TurnDone,
@@ -400,6 +404,7 @@ private:
     static void uiSettingsCallback(void *context);
     static void audioPreemptCallback(audio_client_handle_t client, void *user_ctx);
     static void knobCallback(int steps, void *user_ctx);
+    static void pwrButtonCallback(pwr_button_event_t event, void *user_ctx);
     static MuseUi::Mode uiMode(State state);
     const char *hintText(State state);
     const char *offlineHint();
