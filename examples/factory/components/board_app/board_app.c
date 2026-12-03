@@ -113,6 +113,11 @@ esp_lcd_panel_handle_t board_display_get_panel_handle(void)
     return s_lcd ? s_lcd->panel_handle : NULL;
 }
 
+esp_lcd_panel_io_handle_t board_display_get_panel_io_handle(void)
+{
+    return s_lcd ? s_lcd->io_handle : NULL;
+}
+
 esp_lcd_touch_handle_t board_display_get_touch_handle(void)
 {
     return s_touch ? s_touch->touch_handle : NULL;

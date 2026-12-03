@@ -17,6 +17,8 @@
 #include "board_app.h"
 #include "imu_service.h"
 #include "esp_heap_caps.h"
+#include "esp_lcd_panel_commands.h"  /* LCD_CMD_MADCTL, for panel-level rotation */
+#include "esp_lcd_panel_io.h"        /* esp_lcd_panel_io_tx_param, for MADCTL */
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "lvgl.h"
@@ -1859,12 +1861,20 @@ void MuseUi::updateShake()
 /*
  * Auto-rotate: turn the UI when the board is on its side or upside down.
  * The accel is in the screen's frame (x right, y top, z out; face-up reads
- * (0, 0, 1)) and points up in the world, so the LVGL rotation that keeps
- * the UI upright is the quantized atan2(ax, ay): 0 upright, 90 top points
- * left, 180 upside down, 270 top points right. A 90 clockwise turn of the
- * board gives atan2 = 270, and LVGL 270 is a 90 counter-clockwise turn of
- * the content, which puts content-up on the screen's left — the side that
- * is up in the world — so the mapping is direct, no sign flip.
+ * (0, 0, 1)) and reads the support force, opposite to gravity, so the
+ * physical tilt angle is atan2(-ax, ay): 0 upright, 90 top points right,
+ * 180 upside down, 270 top points left.
+ *
+ * LVGL's rotation runs OPPOSITE to the physical tilt. LVGL ROTATION_90
+ * displays the image 90 deg counter-clockwise (its top edge lands on the
+ * panel's left edge) — verified against lv_display_rotate_point(),
+ * lv_display_rotate_area(), and LVGL's own matrix test, where ROTATION_90
+ * is a 270-degree matrix turn. A board turned 90 deg clockwise (top points
+ * right) has its left edge up in the world, so the UI's top must land on
+ * the panel's left edge: that is LVGL 90, which is atan2(-ax, ay) = 90 for
+ * that tilt. The earlier atan2(ax, ay) turned the picture the wrong way;
+ * it was never visible on hardware because lv_display_set_rotation() alone
+ * does not move any pixels on this panel (see below).
  * Only rotates when the in-plane gravity is clear (max(|ax|, |ay|) > 0.7 g);
  * lying flat keeps the current rotation. A new orientation must hold for
  * 400 ms before it is applied, and quantizing to the nearest 90 is itself
@@ -1875,7 +1885,42 @@ void MuseUi::updateShake()
  * calls lv_display_rotate_point), so no touch transform is needed. The
  * display is square (466x466), so 90/270 do not change the resolution.
  * Display-level, so the video, overlays and knob all rotate with it.
+ *
+ * Panel-level rotation: lv_display_set_rotation() only flips LVGL's flag.
+ * The ESP LVGL adapter bakes rotation in at registration (board_app.c
+ * registers ROTATE_0) and its MIPI flush path reads only that config-time
+ * value and does no software rotation, so the flag alone leaves the pixels
+ * exactly where they were — the #54/#57 symptom. The CO5300 MIPI driver
+ * implements neither mirror nor swap_xy, so this sends MADCTL (0x36)
+ * directly over the panel IO, the same channel
+ * board_display_brightness_set() already uses at runtime for 0x51. The
+ * panel then re-maps the incoming DSI stream, which turns the whole
+ * screen including the video (it writes raw framebuffers, bypassing LVGL).
  */
+/* MADCTL (0x36) value that displays a logical framebuffer pixel (x, y) at
+ * the physical panel position LVGL's rotation flag expects. LVGL's
+ * lv_display_rotate_point() maps a physical touch to logical coordinates;
+ * the panel must show logical (x, y) at the inverse of that map, or touch
+ * lands mirrored relative to the picture:
+ *   LVGL 0   -> physical (x, y)         MADCTL 0x00
+ *   LVGL 90  -> physical (y, H-1-x)     MADCTL MV|MY = 0xA0
+ *   LVGL 180 -> physical (W-1-x, H-1-y) MADCTL MX|MY = 0xC0
+ *   LVGL 270 -> physical (W-1-y, x)     MADCTL MV|MX = 0x60
+ * Base is 0x00: the board config uses RGB element order, so the BGR bit is
+ * clear, and no other MADCTL bits are set at init. Derived from the DCS
+ * bit meanings (MY = row order, MX = column order, MV = row/column
+ * exchange) and checked against lv_display_rotate_point() /
+ * lv_display_rotate_area(). */
+static uint8_t madctl_for_rotation(int rotation_deg)
+{
+    switch (rotation_deg) {
+    case 90:  return LCD_CMD_MV_BIT | LCD_CMD_MY_BIT;
+    case 180: return LCD_CMD_MX_BIT | LCD_CMD_MY_BIT;
+    case 270: return LCD_CMD_MV_BIT | LCD_CMD_MX_BIT;
+    default:  return 0;
+    }
+}
+
 void MuseUi::updateOrientation()
 {
     /* Do NOT gate on _imu_started: that flag is set once in createView
@@ -1907,9 +1952,12 @@ void MuseUi::updateOrientation()
         _orient_pending = -1;   /* flat or free-fall: keep the rotation */
         return;
     }
-    /* Physical rotation, quantized to the nearest 90. atan2f returns
-     * [-pi, pi]; normalize to [0, 360). */
-    float deg = atan2f(ax, ay) * 180.0f / 3.14159265f;
+    /* Physical tilt angle, quantized to the nearest 90. atan2f returns
+     * [-pi, pi]; normalize to [0, 360). The negated ax is the LVGL
+     * rotation, not the tilt angle (see the function comment): LVGL 90 is
+     * a counter-clockwise turn of the image, so the rotation that keeps
+     * the UI upright is atan2f(-ax, ay). */
+    float deg = atan2f(-ax, ay) * 180.0f / 3.14159265f;
     if (deg < 0.0f) {
         deg += 360.0f;
     }
@@ -1933,11 +1981,29 @@ void MuseUi::updateOrientation()
         return;   /* not stable yet */
     }
     _orient_pending = -1;
+    /* Keep the LVGL call: it is what rotates touch (indev_pointer_proc
+     * calls lv_display_rotate_point with this flag). It does not move any
+     * pixels on this panel — the MADCTL write below does that. */
     lv_display_set_rotation(disp, (lv_display_rotation_t)(quant / 90));
+    /* Panel-level rotation, only when the target actually changes (this
+     * block runs once per accepted rotation, after the 400 ms hold).
+     * The CO5300 MIPI driver has no mirror/swap_xy ops, so MADCTL goes
+     * straight over the panel IO. A DCS command mid-stream is the same
+     * mechanism the brightness command already uses at runtime. */
+    esp_lcd_panel_io_handle_t io = board_display_get_panel_io_handle();
+    const uint8_t madctl = madctl_for_rotation(quant);
+    if (io) {
+        esp_err_t err = esp_lcd_panel_io_tx_param(io, LCD_CMD_MADCTL, &madctl, 1);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "auto-rotate: MADCTL 0x%02x failed: %s", madctl, esp_err_to_name(err));
+        }
+    } else {
+        ESP_LOGW(TAG, "auto-rotate: no panel IO handle; LVGL rotation only");
+    }
     /* Force a full redraw with the new rotation: the DSI panel must
      * re-render, not just keep showing the old framebuffer. */
     lv_obj_invalidate(lv_screen_active());
-    ESP_LOGI(TAG, "auto-rotate: %d -> %d (ax %.2f ay %.2f)", current, quant, ax, ay);
+    ESP_LOGI(TAG, "auto-rotate: %d -> %d (ax %.2f ay %.2f) MADCTL 0x%02x", current, quant, ax, ay, madctl);
 }
 
 int MuseUi::replyBottom(int w, int ring_in)
