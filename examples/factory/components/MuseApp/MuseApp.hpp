@@ -256,6 +256,10 @@ private:
 
     char _chat_role[16] = {};
     char _chat_text[512] = {};
+    // The exact "Call ended" status text, so the one-shot clear timer can
+    // tell whether the message is still that status or a newer turn.
+    char _call_ended_text[512] = {};
+    lv_timer_t *_call_ended_timer = nullptr;  // one-shot, clears the status
     char _error_detail[128] = {};
     char _toast[64] = {};  // Applied by refreshUi (LVGL task); see showToastSoon
 
@@ -399,6 +403,7 @@ private:
         void *event_data
     );
     static void uiTimerCallback(lv_timer_t *timer);
+    static void callEndedTimerCallback(lv_timer_t *timer);
     static void uiActionCallback(void *context);
     static void uiHoldCallback(void *context);
     static void uiSettingsCallback(void *context);

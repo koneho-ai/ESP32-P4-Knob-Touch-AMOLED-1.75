@@ -49,6 +49,7 @@ namespace {
 
 constexpr uint32_t RETRY_INTERVAL_MS = 5000;
 constexpr uint32_t ERROR_RETRY_MS = 30000;  // Re-test a failed session this often
+constexpr uint32_t CALL_ENDED_CLEAR_MS = 2500;  // How long the "Call ended" status stays up
 constexpr uint32_t TURN_DRAIN_TIMEOUT_MS = 5000;
 constexpr uint32_t CHAT_SAMPLE_RATE = 16000;
 constexpr uint32_t DEVICE_AUDIO_SAMPLE_RATE = 24000;
@@ -680,6 +681,10 @@ void MuseApp::createUi()
 
 void MuseApp::destroyUi()
 {
+    if (_call_ended_timer) {
+        lv_timer_delete(_call_ended_timer);
+        _call_ended_timer = nullptr;
+    }
     if (_ui_timer) {
         lv_timer_delete(_ui_timer);
         _ui_timer = nullptr;
@@ -1309,7 +1314,21 @@ void MuseApp::handleControlEvent(const ControlEvent &event)
         _in_call.store(false);
         _call_working.store(false);
         muse_wakeword_set_ptt_turn(false);   // the call suppressed the runner
-        setChatMessage("", event.text[0] != '\0' ? event.text : "Call ended");
+        const char *ended_text = event.text[0] != '\0' ? event.text : "Call ended";
+        setChatMessage("", ended_text);
+        // The status is a transient confirmation, not a conversation: clear
+        // it shortly after the call ends instead of leaving it on screen.
+        // The timer only clears if the message is still this call-ended
+        // status, so a turn started in the meantime is left alone.
+        copyString(_call_ended_text, sizeof(_call_ended_text), ended_text);
+        if (_call_ended_timer) {
+            lv_timer_delete(_call_ended_timer);
+            _call_ended_timer = nullptr;
+        }
+        _call_ended_timer = lv_timer_create(callEndedTimerCallback, CALL_ENDED_CLEAR_MS, this);
+        if (_call_ended_timer) {
+            lv_timer_set_repeat_count(_call_ended_timer, 1);
+        }
         State state = _state.load();
         if (_visible.load() &&
                 (state == State::CallConnecting || state == State::Listening ||
@@ -3067,6 +3086,30 @@ void MuseApp::uiTimerCallback(lv_timer_t *timer)
 {
     auto *instance = static_cast<MuseApp *>(lv_timer_get_user_data(timer));
     instance->refreshUi();
+}
+
+void MuseApp::callEndedTimerCallback(lv_timer_t *timer)
+{
+    auto *instance = static_cast<MuseApp *>(lv_timer_get_user_data(timer));
+    if (!instance) {
+        return;
+    }
+    // One-shot: the timer deletes itself after this call, so clear the
+    // handle first.
+    instance->_call_ended_timer = nullptr;
+    if (!instance->_state_mutex ||
+            xSemaphoreTake(instance->_state_mutex, pdMS_TO_TICKS(20)) != pdTRUE) {
+        return;
+    }
+    // Only clear if the message is still the call-ended status (role "" and
+    // the exact text the CallEnded handler set). A turn started since then
+    // has a role or different text and is left alone.
+    const bool still_ended = instance->_chat_role[0] == '\0' &&
+        strncmp(instance->_chat_text, instance->_call_ended_text, sizeof(instance->_chat_text)) == 0;
+    xSemaphoreGive(instance->_state_mutex);
+    if (still_ended) {
+        instance->clearConversationUi();
+    }
 }
 
 void MuseApp::uiActionCallback(void *user_data)
