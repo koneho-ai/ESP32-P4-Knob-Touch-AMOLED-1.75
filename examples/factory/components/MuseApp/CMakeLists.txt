@@ -32,6 +32,7 @@ idf_component_register(
         esp_netif
         esp_timer
         mbedtls
+        minimp3
         nvs_flash
 )
 

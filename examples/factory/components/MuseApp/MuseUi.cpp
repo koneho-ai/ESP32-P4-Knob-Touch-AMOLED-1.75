@@ -576,6 +576,27 @@ bool MuseUi::create(
     lv_obj_center(_mic_label);
     lv_obj_add_event_cb(_mic_btn, micButtonCallback, LV_EVENT_SHORT_CLICKED, this);
 
+    // Text overlay (Link display.show_text): a full-screen black
+    // container with a large centred wrapped label, over the avatar.
+    // Created before the image overlay so a downloaded image stays on
+    // top; showText hides the image first. Hidden until showText.
+    _text_overlay = lv_obj_create(_root);
+    lv_obj_remove_style_all(_text_overlay);
+    lv_obj_set_size(_text_overlay, kScreenPx, kScreenPx);
+    lv_obj_center(_text_overlay);
+    lv_obj_set_style_bg_color(_text_overlay, lv_color_black(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_text_overlay, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_add_flag(_text_overlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(_text_overlay, LV_OBJ_FLAG_HIDDEN);
+    _text_label = lv_label_create(_text_overlay);
+    lv_obj_set_width(_text_label, 400);   /* wrap inside the round screen */
+    lv_label_set_long_mode(_text_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(_text_label, &lv_font_montserrat_28, LV_PART_MAIN);
+    lv_obj_set_style_text_color(_text_label, lv_color_hex(0xffffff), LV_PART_MAIN);
+    lv_obj_set_style_text_align(_text_label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_center(_text_label);
+    lv_obj_add_event_cb(_text_overlay, textEventCallback, LV_EVENT_SHORT_CLICKED, this);
+
     // A downloaded image (Link display.*): over everything on the screen,
     // dismissed by a tap. Created last so it sits on top; hidden until the
     // first rectangle arrives (imageSync unhides it on the frame tick).
@@ -644,6 +665,7 @@ void MuseUi::destroyView()
         xSemaphoreGive(_image_mutex);
     }
     imageHideLocked();
+    hideTextLocked();
     if (_root) {
         lv_obj_delete(_root);
         _root = nullptr;
@@ -657,6 +679,8 @@ void MuseUi::destroyView()
     _caption_scrim = nullptr;
     _gear = nullptr;
     _image = nullptr;
+    _text_overlay = nullptr;
+    _text_label = nullptr;
     _state_label = nullptr;
     _caption = nullptr;
     _hint_label = nullptr;
@@ -931,6 +955,87 @@ void MuseUi::imageHideLocked()
         _image_dirty = false;
     }
     xSemaphoreGive(_image_mutex);
+    // display.show_animation brings the avatar back: it clears the text
+    // overlay too, not just the image.
+    hideTextLocked();
+}
+
+void MuseUi::showText(const char *text, uint32_t duration_ms)
+{
+    if (!text || !text[0]) {
+        return;
+    }
+    if (!board_display_lock(-1)) {
+        return;
+    }
+    showTextLocked(text, duration_ms);
+    board_display_unlock();
+}
+
+void MuseUi::showTextLocked(const char *text, uint32_t duration_ms)
+{
+    if (!_text_overlay || !_text_label) {
+        return;
+    }
+    // The text replaces any image overlay, so the avatar stays hidden
+    // behind exactly one overlay.
+    imageHideLocked();
+    hideTextLocked();   /* drops a previous timer */
+    lv_label_set_text(_text_label, text);
+    lv_obj_remove_flag(_text_overlay, LV_OBJ_FLAG_HIDDEN);
+    if (duration_ms > 0) {
+        _text_timer = lv_timer_create(textTimerCallback, duration_ms, this);
+        if (_text_timer) {
+            lv_timer_set_repeat_count(_text_timer, 1);
+        }
+    }
+}
+
+void MuseUi::hideText()
+{
+    if (!board_display_lock(-1)) {
+        return;
+    }
+    hideTextLocked();
+    board_display_unlock();
+}
+
+void MuseUi::hideTextLocked()
+{
+    if (_text_timer) {
+        lv_timer_delete(_text_timer);
+        _text_timer = nullptr;
+    }
+    if (_text_overlay) {
+        lv_obj_add_flag(_text_overlay, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void MuseUi::textTimerCallback(lv_timer_t *timer)
+{
+    auto *instance = static_cast<MuseUi *>(lv_timer_get_user_data(timer));
+    if (!instance) {
+        return;
+    }
+    // One-shot: the timer deletes itself after this call, so clear the
+    // handle first and hide without touching the timer.
+    instance->_text_timer = nullptr;
+    if (instance->_text_overlay) {
+        lv_obj_add_flag(instance->_text_overlay, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void MuseUi::textEventCallback(lv_event_t *event)
+{
+    auto *instance = static_cast<MuseUi *>(lv_event_get_user_data(event));
+    if (!instance || lv_event_get_code(event) != LV_EVENT_SHORT_CLICKED) {
+        return;
+    }
+    // A tap dismisses the text — and must not also reach the root's
+    // SHORT_CLICKED handler (which would start a talk): stop the event
+    // bubbling here, as the image tap does.
+    lv_event_stop_bubbling(event);
+    instance->hideTextLocked();
 }
 
 /* Each frame: shows a new image and redraws what the download changed. */

@@ -39,6 +39,19 @@ esp_err_t knob_service_attach(knob_step_cb_t cb, void *user_ctx);
  */
 void knob_service_detach(knob_step_cb_t cb, void *user_ctx);
 
+/**
+ * @brief  Cumulative detents since boot (clockwise positive)
+ *
+ *         Counts every confirmed detent, whether or not a listener was
+ *         attached at the time, so it is the knob's position since boot.
+ */
+int knob_service_position(void);
+
+/**
+ * @brief  Direction of the last turn: +1 clockwise, -1 counter-clockwise, 0 none yet
+ */
+int knob_service_last_direction(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -27,13 +27,13 @@ namespace esp_brookesia::apps {
  *
  * The command set mirrors the SDK's app.c on_ws_command for the commands
  * this board supports: display.draw_url, display.draw_file,
- * display.show_animation, voice.configure, wakeword.disable and
- * file.download (OTA avatar clips: downloads a URL to
- * /sdcard/avatar/<name>.avi). The VM commands (device.list_vms / set_vm /
- * reset_vm / unpair) are handled locally by the settings page instead, and
- * discover / sensors / camera / ble.* / app.* / bug.report answer
- * "unsupported" — the board has no tunnel, sensors, camera or BLE
- * command server.
+ * display.show_animation, display.show_text, display.set_brightness,
+ * voice.configure, voice.play_url, wakeword.disable, sensors.read,
+ * file.read, file.write and file.download (OTA avatar clips: downloads
+ * a URL to /sdcard/avatar/<name>.avi). The VM commands (device.list_vms /
+ * set_vm / reset_vm / unpair) are handled locally by the settings page
+ * instead, and discover / camera / ble.* / app.* / bug.report answer
+ * "unsupported" — the board has no tunnel, camera or BLE command server.
  *
  * Threading: the status and command callbacks run on the noise_ctrl task
  * and must never block — the callbacks below only post control events

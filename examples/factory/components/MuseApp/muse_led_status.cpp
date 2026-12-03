@@ -77,4 +77,22 @@ void led_status_show_animation(void)
     }
 }
 
+bool led_status_show_text(const char *text, uint32_t duration_ms)
+{
+    esp_brookesia::apps::MuseUi *ui = linkUi();
+    if (!ui || !text || !text[0]) {
+        return false;
+    }
+    ui->showText(text, duration_ms);
+    return true;
+}
+
+void led_status_hide_text(void)
+{
+    esp_brookesia::apps::MuseUi *ui = linkUi();
+    if (ui) {
+        ui->hideText();
+    }
+}
+
 } // extern "C"
