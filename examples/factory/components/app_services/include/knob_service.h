@@ -16,10 +16,12 @@ extern "C" {
  * @brief  Called with the knob movement since the last call
  *
  *         `steps` is positive for clockwise and negative for counter-clockwise
- *         detents. It runs in the knob task with the LVGL lock held, so it may
- *         update widgets directly but must not block.
+ *         detents. `speed_dps` is the instant speed of the most recent detent
+ *         in the batch, in detents per second (0 when there is no previous
+ *         detent to measure against). It runs in the knob task with the LVGL
+ *         lock held, so it may update widgets directly but must not block.
  */
-typedef void (*knob_step_cb_t)(int steps, void *user_ctx);
+typedef void (*knob_step_cb_t)(int steps, float speed_dps, void *user_ctx);
 
 /**
  * @brief  Start counting knob detents from the Board Manager knob GPIOs
@@ -51,6 +53,14 @@ int knob_service_position(void);
  * @brief  Direction of the last turn: +1 clockwise, -1 counter-clockwise, 0 none yet
  */
 int knob_service_last_direction(void);
+
+/**
+ * @brief  Instant speed of the last confirmed detent, in detents per second
+ *
+ *         Measured from the gap to the previous confirmed detent; 0 when no
+ *         detent has been confirmed yet (or the first detent after boot).
+ */
+float knob_service_last_speed_dps(void);
 
 #ifdef __cplusplus
 }

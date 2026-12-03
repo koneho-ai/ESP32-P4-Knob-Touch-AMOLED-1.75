@@ -69,7 +69,7 @@ namespace esp_brookesia::apps
         static void title_cb(lv_event_t *e);
         static void back_async(void *user_data);
         static void timer_cb(lv_timer_t *timer);
-        static void knob_cb(int steps, void *user_ctx);
+        static void knob_cb(int steps, float speed_dps, void *user_ctx);
     };
 
 } // namespace esp_brookesia::apps

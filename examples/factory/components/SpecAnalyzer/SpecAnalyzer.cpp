@@ -413,7 +413,7 @@ void SpecAnalyzer::setStyle(int style, bool announce)
     }
 }
 
-void SpecAnalyzer::knob_cb(int steps, void *user_ctx)
+void SpecAnalyzer::knob_cb(int steps, float, void *user_ctx)
 {
     SpecAnalyzer *app = static_cast<SpecAnalyzer *>(user_ctx);
     if (app && app->_canvas) {

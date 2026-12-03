@@ -141,7 +141,7 @@ private:
     static void slider_event_cb(lv_event_t *e);
     static void size_event_cb(lv_event_t *e);
     static void shelf_button_cb(lv_event_t *e);
-    static void knob_cb(int steps, void *user_ctx);
+    static void knob_cb(int steps, float speed_dps, void *user_ctx);
     static void storage_event_cb(storage_event_t event, void *user_ctx);
     static void fallbackLoaderTask(void *arg);
 };

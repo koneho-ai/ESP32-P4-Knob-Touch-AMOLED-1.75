@@ -147,7 +147,7 @@ namespace esp_brookesia::apps
         static void audioTask(void *arg);
         static void audioOutTask(void *arg);
         static void onAudioPreempt(audio_client_handle_t client, void *user_ctx);
-        static void knobCallback(int steps, void *user_ctx);
+        static void knobCallback(int steps, float speed_dps, void *user_ctx);
         static void onStorageEvent(storage_event_t event, void *user_ctx);
     };
 

@@ -302,7 +302,7 @@ private:
     static void uiTimerCallback(lv_timer_t *timer);
     static void uiActionCallback(void *context);
     static void audioPreemptCallback(audio_client_handle_t client, void *user_ctx);
-    static void knobCallback(int steps, void *user_ctx);
+    static void knobCallback(int steps, float speed_dps, void *user_ctx);
     static XiaozhiUi::Mode uiMode(State state);
     const char *hintText(State state);
     const char *offlineHint();

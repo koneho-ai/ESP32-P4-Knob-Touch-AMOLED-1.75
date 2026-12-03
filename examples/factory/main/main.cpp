@@ -58,7 +58,7 @@ using namespace esp_brookesia::systems::phone;
 constexpr bool EXAMPLE_SHOW_MEM_INFO = true;
 
 /* Turns home screen pages. Apps that use the knob attach above this listener while in front. */
-static void launcher_knob_cb(int steps, void *user_ctx)
+static void launcher_knob_cb(int steps, float, void *user_ctx)
 {
     Phone *phone = static_cast<Phone *>(user_ctx);
     auto &display = phone->getDisplay();

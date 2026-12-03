@@ -81,7 +81,7 @@ private:
     void closeList(void);
 
     static void timer_cb(lv_timer_t *timer);
-    static void knob_cb(int steps, void *user_ctx);
+    static void knob_cb(int steps, float speed_dps, void *user_ctx);
     static void storage_event_cb(storage_event_t event, void *user_ctx);
     static void list_event_cb(lv_event_t *e);
 };

@@ -61,7 +61,7 @@ private:
     void onAction(NowPlayingView::Action action);
 
     static void refresh_timer_cb(lv_timer_t *timer);
-    static void knob_cb(int steps, void *user_ctx);
+    static void knob_cb(int steps, float speed_dps, void *user_ctx);
 };
 
 } // namespace esp_brookesia::apps

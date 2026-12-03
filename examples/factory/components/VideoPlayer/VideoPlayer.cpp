@@ -750,7 +750,7 @@ namespace esp_brookesia::apps
         static_cast<VideoPlayer *>(user_ctx)->audio_preempted = true;
     }
 
-    void VideoPlayer::knobCallback(int steps, void *user_ctx)
+    void VideoPlayer::knobCallback(int steps, float, void *user_ctx)
     {
         (void)user_ctx;
         audio_service_set_volume(audio_service_get_volume() + steps * KNOB_VOLUME_STEP);

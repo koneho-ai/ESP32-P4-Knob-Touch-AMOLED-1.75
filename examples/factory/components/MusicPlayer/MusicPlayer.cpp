@@ -402,7 +402,7 @@ void MusicPlayer::timer_cb(lv_timer_t *timer)
     app->updateText(false);
 }
 
-void MusicPlayer::knob_cb(int steps, void *user_ctx)
+void MusicPlayer::knob_cb(int steps, float, void *user_ctx)
 {
     MusicPlayer *app = static_cast<MusicPlayer *>(user_ctx);
     if (!app || !app->_view.root()) {

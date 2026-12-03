@@ -1032,7 +1032,7 @@ void Motion::drawSensors(const imu_sample_t &sample)
  * Input
  * ------------------------------------------------------------------------- */
 
-void Motion::knob_cb(int steps, void *user_ctx)
+void Motion::knob_cb(int steps, float, void *user_ctx)
 {
     Motion *app = static_cast<Motion *>(user_ctx);
     if (app && app->_canvas) {

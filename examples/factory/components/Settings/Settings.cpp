@@ -291,8 +291,9 @@ namespace esp_brookesia::apps
         settings->checkWlanReturn();
     }
 
-    void Settings::knob_cb(int steps, void *user_ctx)
+    void Settings::knob_cb(int steps, float speed_dps, void *user_ctx)
     {
+        (void)speed_dps;  // Exposed for future use; scrolling stays one item per detent.
         Settings *settings = static_cast<Settings *>(user_ctx);
         if (!settings || !settings->_list_root)
         {
