@@ -182,6 +182,15 @@ public:
     }
     void setNotifyDismissCallback(void (*cb)(void *), void *ctx);
 
+    /* ---- Emote (Link avatar.emote) ----
+     * Play one named mood clip for a full loop, then fall back to the
+     * mode clip (the idle pool in Ready) — the same one-loop tap
+     * reaction, but the clip is chosen by name instead of at random.
+     * Returns false when the mood is not a known clip or its .avi is
+     * not on the SD card. Safe from any task: it takes the display
+     * lock before arming the tap-clip state. */
+    bool playEmote(const char *mood);
+
     lv_obj_t *root() const
     {
         return _root;

@@ -1605,6 +1605,16 @@ static char *build_register_json(void) {
                     qr_required, nullptr);
         cJSON_AddNumberToObject(
             cJSON_GetObjectItem(commands, "display.show_qr"), "timeout_ms", 10000);
+        cJSON *emote_required = cJSON_CreateObject();
+        cJSON_AddItemToObject(emote_required, "mood",
+                              string_param("Mood clip name, e.g. happy, sad, "
+                                           "excited, sleepy, curious."));
+        add_command(commands, "avatar.emote",
+                    "Play one named mood clip on the avatar for a loop, "
+                    "then back to idle.",
+                    emote_required, nullptr);
+        cJSON_AddNumberToObject(
+            cJSON_GetObjectItem(commands, "avatar.emote"), "timeout_ms", 10000);
     }
 #endif
 

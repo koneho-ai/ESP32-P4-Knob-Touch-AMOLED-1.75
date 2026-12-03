@@ -1583,6 +1583,17 @@ static const char *kIdlePool[] = {
 static constexpr int kIdlePoolCount =
     (int)(sizeof(kIdlePool) / sizeof(kIdlePool[0]));
 
+/* All avatar clips on the card (avatar.emote accepts any of these). */
+static const char *kEmoteMoods[] = {
+    "calm", "confused", "curious", "determined", "dizzy", "drowsy",
+    "excited", "gentle", "happy", "idle-blink", "idle-breathe",
+    "idle-look", "idle-sway", "idle-wave", "laughing", "listening",
+    "playful", "proud", "sad", "shy", "sleepy", "speaking",
+    "surprised", "thinking", "tickle", "waking", "working",
+};
+static constexpr int kEmoteMoodCount =
+    (int)(sizeof(kEmoteMoods) / sizeof(kEmoteMoods[0]));
+
 static bool idleClipExists(const char *clip)
 {
     char path[64];
@@ -1593,6 +1604,39 @@ static bool idleClipExists(const char *clip)
         return true;
     }
     return false;
+}
+
+/* avatar.emote: arm the one-loop tap reaction with a named clip instead
+ * of a random one. The frame tick plays it for exactly one full loop
+ * and then falls back to the mode clip (the idle pool in Ready), so
+ * the avatar is never stuck on the mood. Runs on the noise_ctrl task,
+ * so the tap-clip state is armed under the display lock. */
+bool MuseUi::playEmote(const char *mood)
+{
+    if (!mood || !mood[0]) {
+        return false;
+    }
+    bool known = false;
+    for (int i = 0; i < kEmoteMoodCount; i++) {
+        if (strcmp(kEmoteMoods[i], mood) == 0) {
+            known = true;
+            break;
+        }
+    }
+    if (!known || !idleClipExists(mood)) {
+        return false;
+    }
+    if (!board_display_lock(-1)) {
+        return false;
+    }
+    strncpy(_tap_clip, mood, sizeof(_tap_clip) - 1);
+    _tap_clip[sizeof(_tap_clip) - 1] = '\0';
+    /* One full loop of the picked clip: armed here, the loop window is
+     * set when the clip actually starts playing (updateVideoAvatar). */
+    _tap_armed = true;
+    _tap_until_loop = 0;
+    board_display_unlock();
+    return true;
 }
 
 const char *MuseUi::idleClip()
