@@ -169,9 +169,10 @@ void file_download_done(FileDownloadCtx *ctx, bool ok, const char *code, const c
     free(ctx);
 }
 
-// Clip names are only [A-Za-z0-9_], non-empty, max 32 chars. That rules
+// Clip names are only [A-Za-z0-9_-], non-empty, max 32 chars. That rules
 // out slashes, ".." and any other path trick, so the destination is
-// always /sdcard/avatar/<name>.avi.
+// always /sdcard/avatar/<name>.avi. The hyphen is allowed because the
+// idle clips are hyphenated (idle-blink, idle-sway, ...).
 bool file_download_name_ok(const char *name)
 {
     if (!name || name[0] == '\0') {
@@ -184,7 +185,7 @@ bool file_download_name_ok(const char *name)
     for (size_t i = 0; i < len; i++) {
         char c = name[i];
         if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-              c == '_')) {
+              c == '_' || c == '-')) {
             return false;
         }
     }
