@@ -15,13 +15,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
+#include <math.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 
+#include "esp_app_desc.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -31,6 +36,7 @@
 
 #include "audio_service.h"
 #include "board_app.h"
+#include "haptic_service.h"
 #include "imu_service.h"
 #include "knob_service.h"
 
@@ -789,6 +795,392 @@ cJSON *display_set_brightness_command(cJSON *params)
     return result;
 }
 
+// ---- display.sleep / display.wake ----
+//
+// Sleep turns the screen off by setting the panel brightness to 0
+// (the same DSI command board_display_backlight_off uses); the app
+// keeps running and only the display goes dark. Wake restores the
+// brightness that was active before sleep. Both are idempotent:
+// sleeping twice keeps the saved brightness, waking twice is a no-op.
+// The saved brightness is deliberately not persisted: after a reboot
+// the display comes up at the persisted brightness instead.
+
+int s_sleep_saved_brightness = -1;   // -1: awake; >= 0: asleep, restore this
+
+cJSON *display_sleep_command()
+{
+    if (s_sleep_saved_brightness >= 0) {
+        cJSON *result = cJSON_CreateObject();
+        cJSON_AddBoolToObject(result, "ok", true);
+        return result;
+    }
+    s_sleep_saved_brightness = board_display_brightness_get();
+    if (board_display_brightness_set(0) != ESP_OK) {
+        s_sleep_saved_brightness = -1;
+        return command_error("no_display", "the display is not available");
+    }
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    return result;
+}
+
+cJSON *display_wake_command()
+{
+    if (s_sleep_saved_brightness < 0) {
+        cJSON *result = cJSON_CreateObject();
+        cJSON_AddBoolToObject(result, "ok", true);
+        return result;
+    }
+    const int restore = s_sleep_saved_brightness;
+    s_sleep_saved_brightness = -1;
+    if (board_display_brightness_set(restore) != ESP_OK) {
+        return command_error("no_display", "the display is not available");
+    }
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    return result;
+}
+
+// ---- display.show_qr ----
+//
+// Renders a QR code for the text on the 466x466 screen (Nayuki
+// qrcodegen, ECC medium) through the QR overlay in MuseUi: a white
+// full-screen overlay with the code centred. Hides the avatar like
+// display.draw_url / show_text. Dismissed by a tap or by
+// display.show_animation. Text is capped at 512 chars so the code
+// stays within version 40 and the canvas stays on screen.
+
+cJSON *display_show_qr_command(cJSON *params)
+{
+    cJSON *text = cJSON_GetObjectItem(params, "text");
+    if (!cJSON_IsString(text) || !text->valuestring || !text->valuestring[0]) {
+        return command_error("missing_param", "text is required");
+    }
+    if (strlen(text->valuestring) > 512) {
+        return command_error("invalid_params", "text is too long (max 512 chars)");
+    }
+    if (!led_status_show_qr(text->valuestring)) {
+        return command_error("no_display", "the display is not available");
+    }
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    return result;
+}
+
+// ---- file.list / file.delete (SD card) ----
+//
+// file.list lists a directory under /sdcard/ ("/sdcard/" itself is
+// allowed); file.delete removes a file, or an empty directory. Both
+// reuse sd_path_ok's rule (under /sdcard/, no "..").
+
+bool sd_dir_path_ok(const char *path)
+{
+    if (!path || strncmp(path, "/sdcard/", 8) != 0) {
+        return false;
+    }
+    // "/sdcard/" itself is a directory; anything longer must not be
+    // just the prefix either.
+    if (path[8] == '\0') {
+        return true;
+    }
+    return strstr(path, "..") == nullptr;
+}
+
+int compare_file_names(const void *a, const void *b)
+{
+    const char * const *sa = (const char * const *)a;
+    const char * const *sb = (const char * const *)b;
+    return strcmp(*sa, *sb);
+}
+
+cJSON *file_list_command(cJSON *params)
+{
+    cJSON *path = cJSON_GetObjectItem(params, "path");
+    if (!cJSON_IsString(path) || !path->valuestring || !path->valuestring[0]) {
+        return command_error("missing_param", "path is required");
+    }
+    if (!sd_dir_path_ok(path->valuestring)) {
+        return command_error("invalid_params", "path must be a directory under /sdcard/ without '..'");
+    }
+    DIR *dir = opendir(path->valuestring);
+    if (!dir) {
+        return command_error(errno == ENOENT ? "not_found" : "io_error",
+                             errno == ENOENT ? "no such directory" : "cannot open the directory");
+    }
+    // Collect names first (cap 200, sorted), then stat each one.
+    constexpr size_t kFileListMax = 200;
+    char *names[kFileListMax];
+    size_t count = 0;
+    bool truncated = false;
+    struct dirent *entry = nullptr;
+    while ((entry = readdir(dir)) != nullptr) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        if (count >= kFileListMax) {
+            truncated = true;
+            continue;
+        }
+        names[count] = strdup(entry->d_name);
+        if (!names[count]) {
+            truncated = true;
+            continue;
+        }
+        count++;
+    }
+    closedir(dir);
+    qsort(names, count, sizeof(char *), compare_file_names);
+    cJSON *result = cJSON_CreateObject();
+    cJSON *files = cJSON_CreateArray();
+    if (!result || !files) {
+        for (size_t i = 0; i < count; i++) {
+            free(names[i]);
+        }
+        cJSON_Delete(result);
+        cJSON_Delete(files);
+        return command_error("out_of_memory", "failed to allocate");
+    }
+    for (size_t i = 0; i < count; i++) {
+        char full[300];
+        snprintf(full, sizeof(full), "%s%s%s", path->valuestring,
+                 path->valuestring[strlen(path->valuestring) - 1] == '/' ? "" : "/", names[i]);
+        struct stat st{};
+        cJSON *file = cJSON_CreateObject();
+        if (!file) {
+            continue;
+        }
+        cJSON_AddStringToObject(file, "name", names[i]);
+        if (stat(full, &st) == 0) {
+            cJSON_AddNumberToObject(file, "size", (double)st.st_size);
+            cJSON_AddBoolToObject(file, "is_dir", S_ISDIR(st.st_mode));
+        } else {
+            cJSON_AddNumberToObject(file, "size", 0);
+            cJSON_AddBoolToObject(file, "is_dir", false);
+        }
+        cJSON_AddItemToArray(files, file);
+        free(names[i]);
+    }
+    cJSON_AddBoolToObject(result, "ok", true);
+    cJSON_AddStringToObject(result, "path", path->valuestring);
+    cJSON_AddItemToObject(result, "files", files);
+    if (truncated) {
+        cJSON_AddBoolToObject(result, "truncated", true);
+    }
+    return result;
+}
+
+cJSON *file_delete_command(cJSON *params)
+{
+    cJSON *path = cJSON_GetObjectItem(params, "path");
+    if (!cJSON_IsString(path) || !path->valuestring || !path->valuestring[0]) {
+        return command_error("missing_param", "path is required");
+    }
+    if (!sd_dir_path_ok(path->valuestring) || strcmp(path->valuestring, "/sdcard/") == 0) {
+        return command_error("invalid_params", "path must be under /sdcard/ without '..'");
+    }
+    struct stat st{};
+    if (stat(path->valuestring, &st) != 0) {
+        return command_error("not_found", "no such file or directory");
+    }
+    if (S_ISDIR(st.st_mode)) {
+        if (rmdir(path->valuestring) != 0) {
+            if (errno == ENOTEMPTY || errno == EEXIST) {
+                return command_error("invalid_params", "directory is not empty");
+            }
+            return command_error("io_error", "cannot remove the directory");
+        }
+    } else {
+        if (remove(path->valuestring) != 0) {
+            return command_error("io_error", "cannot delete the file");
+        }
+    }
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    cJSON_AddStringToObject(result, "path", path->valuestring);
+    return result;
+}
+
+// ---- device.reboot / device.info ----
+//
+// reboot answers {ok:true} first, then restarts the board after a
+// short delay so the reply has a chance to go out (a one-shot timer:
+// the result is sent by the Link layer after this callback returns).
+// The backend may or may not deliver the reply before the reboot —
+// that is expected.
+// device.info reports the board's current state. The Link session
+// only exists while the Muse app is visible, so the app answering is
+// always Muse. A value that cannot be read is null, not a failure.
+
+void reboot_timer_cb(void *arg)
+{
+    (void)arg;
+    esp_restart();
+}
+
+cJSON *device_reboot_command()
+{
+    static esp_timer_handle_t s_reboot_timer = nullptr;
+    if (!s_reboot_timer) {
+        const esp_timer_create_args_t args = {
+            .callback = reboot_timer_cb,
+            .name = "reboot",
+        };
+        if (esp_timer_create(&args, &s_reboot_timer) != ESP_OK) {
+            return command_error("out_of_memory", "cannot schedule the reboot");
+        }
+    }
+    esp_timer_start_once(s_reboot_timer, 500 * 1000);
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    return result;
+}
+
+cJSON *device_info_command()
+{
+    cJSON *result = cJSON_CreateObject();
+    if (!result) {
+        return command_error("out_of_memory", "failed to allocate");
+    }
+    cJSON_AddBoolToObject(result, "ok", true);
+    cJSON_AddStringToObject(result, "app", "Muse");
+    const esp_app_desc_t *desc = esp_app_get_description();
+    cJSON_AddStringToObject(result, "version", desc ? desc->version : "unknown");
+    cJSON_AddNumberToObject(result, "uptime_s", (double)(esp_timer_get_time() / 1000000));
+    wifi_service_info_t wifi_info{};
+    wifi_service_get_info(&wifi_info);
+    if (wifi_info.ssid[0]) {
+        cJSON_AddStringToObject(result, "wifi_ssid", wifi_info.ssid);
+    } else {
+        cJSON_AddNullToObject(result, "wifi_ssid");
+    }
+    if (wifi_info.ip[0]) {
+        cJSON_AddStringToObject(result, "ip", wifi_info.ip);
+    } else {
+        cJSON_AddNullToObject(result, "ip");
+    }
+    struct statvfs st{};
+    if (statvfs("/sdcard", &st) == 0) {
+        cJSON_AddNumberToObject(result, "sd_free_bytes", (double)st.f_bfree * (double)st.f_bsize);
+        cJSON_AddNumberToObject(result, "sd_total_bytes", (double)st.f_blocks * (double)st.f_bsize);
+    } else {
+        cJSON_AddNullToObject(result, "sd_free_bytes");
+        cJSON_AddNullToObject(result, "sd_total_bytes");
+    }
+    cJSON_AddNumberToObject(result, "heap_free",
+                            (double)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(result, "psram_free",
+                            (double)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    return result;
+}
+
+// ---- haptics.play ----
+//
+// The board's vibration motor is on/off only (DRV8837, no PWM), so
+// "intensity" is timing: a stronger feel is a longer on-time — the
+// knob clicks use the same trick (a stronger click is a longer kick).
+// Patterns alternate on/off times starting with on; each on-time is
+// capped at HAPTIC_MAX_ON_MS (500 ms) by the service. The presets
+// are shared with notify.alert, which maps its urgency levels onto
+// them (info->soft, normal->pulse, urgent->double, critical->triple).
+
+struct HapticPreset {
+    const char *name;
+    uint16_t pattern[5];
+    size_t count;
+};
+
+const HapticPreset kHapticPresets[] = {
+    {"tap",    {60},                     1},
+    {"pulse",  {150},                    1},
+    {"long",   {500},                    1},
+    {"double", {150, 120, 150},          3},
+    {"triple", {150, 120, 150, 120, 150}, 5},
+    {"soft",   {40},                     1},
+    {"strong", {500, 100, 300},          3},
+};
+
+const HapticPreset *haptics_preset(const char *name)
+{
+    for (const auto &p : kHapticPresets) {
+        if (strcmp(p.name, name) == 0) {
+            return &p;
+        }
+    }
+    return nullptr;
+}
+
+// Builds the on/off pattern for a preset, applying the optional
+// intensity (0-100, scales the on-times from 0.3x to 1.0x) and
+// duration_ms (replaces the on-times) overrides. intensity and
+// duration_ms are -1 when not given. Returns false for an unknown
+// preset.
+bool haptics_build_pattern(const char *name, int intensity, int duration_ms, uint16_t *out,
+                           size_t *out_count)
+{
+    const HapticPreset *preset = haptics_preset(name);
+    if (!preset) {
+        return false;
+    }
+    const float factor = intensity < 0 ? 1.0f : 0.3f + 0.7f * (intensity / 100.0f);
+    for (size_t i = 0; i < preset->count; i++) {
+        uint16_t ms = preset->pattern[i];
+        if ((i % 2) == 0) {   // on-time
+            if (duration_ms >= 0) {
+                ms = (uint16_t)duration_ms;
+            } else {
+                ms = (uint16_t)(ms * factor);
+            }
+            if (ms < 20) {
+                ms = 20;   // the motor needs ~30 ms to spin up
+            }
+            if (ms > HAPTIC_MAX_ON_MS) {
+                ms = HAPTIC_MAX_ON_MS;
+            }
+        }
+        out[i] = ms;
+    }
+    *out_count = preset->count;
+    return true;
+}
+
+cJSON *haptics_play_command(cJSON *params)
+{
+    cJSON *preset = cJSON_GetObjectItem(params, "preset");
+    if (!cJSON_IsString(preset) || !preset->valuestring || !preset->valuestring[0]) {
+        return command_error("missing_param", "preset is required");
+    }
+    int intensity = -1;
+    cJSON *intensity_json = cJSON_GetObjectItem(params, "intensity");
+    if (intensity_json) {
+        if (!cJSON_IsNumber(intensity_json) || intensity_json->valueint < 0 ||
+            intensity_json->valueint > 100) {
+            return command_error("invalid_params", "intensity must be 0-100");
+        }
+        intensity = intensity_json->valueint;
+    }
+    int duration_ms = -1;
+    cJSON *duration_json = cJSON_GetObjectItem(params, "duration_ms");
+    if (duration_json) {
+        if (!cJSON_IsNumber(duration_json) || duration_json->valueint < 0) {
+            return command_error("invalid_params", "duration_ms must be >= 0");
+        }
+        duration_ms = duration_json->valueint;
+    }
+    uint16_t pattern[HAPTIC_MAX_STEPS];
+    size_t count = 0;
+    if (!haptics_build_pattern(preset->valuestring, intensity, duration_ms, pattern, &count)) {
+        return command_error("invalid_params",
+                             "unknown preset (tap, pulse, long, double, triple, soft, strong)");
+    }
+    if (haptic_play(pattern, count) != ESP_OK) {
+        return command_error("unavailable", "the haptic motor is not available");
+    }
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    cJSON_AddStringToObject(result, "preset", preset->valuestring);
+    return result;
+}
+
 // ---- voice.play_url ----
 //
 // Downloads an MP3 from a URL and plays it through the speaker. The
@@ -815,6 +1207,10 @@ std::atomic<bool> s_voice_play_busy{false};
 // Set when another client takes audio over mid-playback (the play
 // loop exits cleanly instead of writing into a lost client).
 std::atomic<bool> s_voice_play_stop{false};
+// Set by voice.stop (a user-initiated stop); the preempt callback only
+// sets s_voice_play_stop. The play task reports "stopped" for the
+// former and "audio output was taken over" for the latter.
+std::atomic<bool> s_voice_play_user_stop{false};
 audio_client_handle_t s_voice_play_client = nullptr;   // registered lazily
 
 constexpr int kVoicePlayTimeoutMs = 10000;    // per socket operation
@@ -929,6 +1325,14 @@ bool voice_play_download(VoicePlayCtx *ctx, FILE *out, size_t *bytes_out, const 
     size_t bytes = 0;
     ok = true;
     while (ok) {
+        if (s_voice_play_stop.load()) {
+            // voice.stop while the download is still running: abort
+            // promptly instead of downloading a file nobody will play.
+            *code = "stopped";
+            *message = "playback stopped";
+            ok = false;
+            break;
+        }
         if (esp_timer_get_time() > deadline_us) {
             *code = "download_failed";
             *message = "download timed out";
@@ -1083,8 +1487,13 @@ bool voice_play_decode(FILE *f, audio_client_handle_t client, const char **code,
     heap_caps_free(resampled);
     heap_caps_free(stereo);
     if (s_voice_play_stop.load()) {
-        *code = "playback_failed";
-        *message = "audio output was taken over";
+        if (s_voice_play_user_stop.load()) {
+            *code = "stopped";
+            *message = "playback stopped";
+        } else {
+            *code = "playback_failed";
+            *message = "audio output was taken over";
+        }
         return false;
     }
     if (ok && !played_any) {
@@ -1186,6 +1595,7 @@ bool voice_play_start(const char *url, noise_ctrl_session_generation_t session_g
         return false;
     }
     s_voice_play_stop.store(false);
+    s_voice_play_user_stop.store(false);
     bool https = strncasecmp(url, "https://", 8) == 0;
     size_t stack = https ? 8192 : 6144;   // TLS handshake runs on the task stack
     size_t need = stack + (https ? 8 * 1024 : 6 * 1024) + 4 * 1024;
@@ -1223,6 +1633,284 @@ bool voice_play_start(const char *url, noise_ctrl_session_generation_t session_g
         return false;
     }
     return true;
+}
+
+// ---- voice.stop ----
+//
+// Stops a voice.play_url playback in progress: sets the same stop
+// flag the play loop and the download loop watch, so the task exits
+// and cleans up (temp file deleted, busy cleared). The play task's
+// own async result then reports "stopped" instead of a failure, so
+// the two are distinguishable. Does not touch a voice-note/call
+// turn's audio — only the play_url task watches this flag. Returns
+// stopped=false when nothing was playing.
+
+cJSON *voice_stop_command()
+{
+    const bool was_playing = s_voice_play_busy.load();
+    if (was_playing) {
+        s_voice_play_user_stop.store(true);
+        s_voice_play_stop.store(true);
+    }
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    cJSON_AddBoolToObject(result, "stopped", was_playing);
+    return result;
+}
+
+// ---- notify.alert / notify.dismiss ----
+//
+// A notification is three channels at once: haptics (one of the
+// haptics.play presets), a locally synthesised sine tone (no MP3
+// download — the tones are generated as PCM and written through a
+// dedicated "Notify" audio client, the same audio service
+// voice.play_url uses), and a coloured ring at the screen edge plus
+// the text on the text overlay (MuseUi::showNotify).
+//
+// The urgency preset controls ONLY the style (haptics + sound +
+// ring colour/flash). How long the notification stays is a separate
+// per-notification parameter: dismiss_after_ms (0 or omitted = no
+// auto-dismiss, stays until tapped). A tap always dismisses, as does
+// display.show_animation and notify.dismiss. notify.dismiss reports
+// whether a notification was showing.
+//
+// The sound runs on its own task. It exits when the notification is
+// dismissed (the dismiss callback sets s_notify_stop), when a newer
+// notification replaces it (the generation changes), or when another
+// client takes audio over (its writes then fail). The task has no
+// preempt callback on purpose: a preempt callback that set the shared
+// stop flag would also stop a newer notification that just took audio
+// over from this one.
+
+constexpr uint32_t kNotifyOutRate = 24000;   // device audio rate
+
+std::atomic<int> s_notify_gen{0};            // increments per notification
+std::atomic<bool> s_notify_stop{false};      // dismiss/preempt: stop the sound task
+std::atomic<bool> s_notify_busy{false};
+audio_client_handle_t s_notify_client = nullptr;   // registered lazily
+
+struct NotifyTone {
+    int freq;   // Hz
+    int ms;     // duration
+};
+
+struct NotifyPreset {
+    const char *name;
+    const char *haptic;   // haptics.play preset
+    const NotifyTone *tones;
+    size_t tone_count;
+    float amp;            // 0..1 of full scale
+    uint32_t color;       // ring colour (RGB hex)
+    uint32_t flash_ms;    // ring flash period, 0 = steady ring
+    bool repeat;          // loop the tones + haptics until dismissed
+};
+
+const NotifyTone kNotifyTonesInfo[] = {{880, 150}};
+const NotifyTone kNotifyTonesNormal[] = {{660, 150}, {880, 200}};
+const NotifyTone kNotifyTonesUrgent[] = {{523, 150}, {659, 150}, {784, 200}};
+const NotifyTone kNotifyTonesCritical[] = {{440, 200}, {880, 200}};
+
+const NotifyPreset kNotifyPresets[] = {
+    {"info",     "soft",   kNotifyTonesInfo,     1, 0.30f, 0x00BCD4, 0,   false},
+    {"normal",   "pulse",  kNotifyTonesNormal,   2, 0.40f, 0x4CAF50, 0,   false},
+    {"urgent",   "double", kNotifyTonesUrgent,   3, 0.50f, 0xFF9800, 300, false},
+    {"critical", "triple", kNotifyTonesCritical, 2, 0.60f, 0xF44336, 150, true},
+};
+
+constexpr float kNotifyPi = 3.14159265358979323846f;
+
+struct NotifyCtx {
+    int preset;   // index into kNotifyPresets
+    int gen;
+};
+
+// Writes a sine tone as interleaved stereo 16-bit PCM. Returns false
+// when the notification was dismissed/replaced, or the audio client
+// was lost (preempted by another client: writes from a non-owner fail).
+bool notify_write_tone(audio_client_handle_t client, int freq, int ms, float amp, int gen)
+{
+    const int total = (int)(kNotifyOutRate * (uint32_t)ms / 1000);
+    int16_t buf[256 * 2];   // 256 stereo frames per chunk
+    int done = 0;
+    while (done < total) {
+        if (s_notify_gen.load() != gen || s_notify_stop.load()) {
+            return false;
+        }
+        const int n = total - done < 256 ? total - done : 256;
+        for (int i = 0; i < n; i++) {
+            const float t = (float)(done + i) / (float)kNotifyOutRate;
+            const float v = sinf(2.0f * kNotifyPi * (float)freq * t) * amp;
+            const int16_t s = (int16_t)(v * 32767.0f);
+            buf[i * 2] = s;
+            buf[i * 2 + 1] = s;
+        }
+        if (audio_client_write(client, buf, (size_t)n * 2 * sizeof(int16_t)) != ESP_OK) {
+            return false;
+        }
+        done += n;
+    }
+    return true;
+}
+
+bool notify_write_silence(audio_client_handle_t client, int ms, int gen)
+{
+    const int total = (int)(kNotifyOutRate * (uint32_t)ms / 1000);
+    int16_t buf[256 * 2] = {};
+    int done = 0;
+    while (done < total) {
+        if (s_notify_gen.load() != gen || s_notify_stop.load()) {
+            return false;
+        }
+        const int n = total - done < 256 ? total - done : 256;
+        if (audio_client_write(client, buf, (size_t)n * 2 * sizeof(int16_t)) != ESP_OK) {
+            return false;
+        }
+        done += n;
+    }
+    return true;
+}
+
+void notify_sound_task(void *arg)
+{
+    NotifyCtx *ctx = static_cast<NotifyCtx *>(arg);
+    const int gen = ctx->gen;
+    const NotifyPreset *preset = &kNotifyPresets[ctx->preset];
+    free(ctx);
+
+    if (!s_notify_client) {
+        const audio_client_config_t cfg = {
+            .name = "Notify",
+            .on_preempt = nullptr,
+            .user_ctx = nullptr,
+        };
+        if (audio_client_register(&cfg, &s_notify_client) != ESP_OK) {
+            s_notify_client = nullptr;
+        }
+    }
+    if (!s_notify_client || audio_client_acquire(s_notify_client) != ESP_OK ||
+        audio_client_set_format(s_notify_client, kNotifyOutRate, 16, 2) != ESP_OK) {
+        if (s_notify_client) {
+            audio_client_release(s_notify_client);
+        }
+        if (s_notify_gen.load() == gen) {
+            s_notify_busy.store(false);
+        }
+        vTaskDelete(nullptr);
+        return;
+    }
+    bool ok = true;
+    do {
+        for (size_t i = 0; ok && i < preset->tone_count; i++) {
+            ok = notify_write_tone(s_notify_client, preset->tones[i].freq, preset->tones[i].ms,
+                                   preset->amp, gen);
+            if (ok && i + 1 < preset->tone_count) {
+                ok = notify_write_silence(s_notify_client, 40, gen);
+            }
+        }
+        if (!ok || !preset->repeat) {
+            break;
+        }
+        // Critical repeats: re-trigger the haptics each cycle, then a pause.
+        uint16_t pattern[HAPTIC_MAX_STEPS];
+        size_t count = 0;
+        if (haptics_build_pattern(preset->haptic, -1, -1, pattern, &count)) {
+            haptic_play(pattern, count);
+        }
+        ok = notify_write_silence(s_notify_client, 400, gen);
+    } while (ok && preset->repeat);
+    audio_client_release(s_notify_client);
+    if (s_notify_gen.load() == gen) {
+        s_notify_busy.store(false);
+    }
+    vTaskDelete(nullptr);
+}
+
+// Runs when the notification is dismissed (tap, auto-dismiss, or
+// show_animation): stops the sound task.
+void notify_dismiss_cb(void *ctx)
+{
+    (void)ctx;
+    s_notify_stop.store(true);
+}
+
+cJSON *notify_alert_command(cJSON *params)
+{
+    cJSON *preset_json = cJSON_GetObjectItem(params, "preset");
+    if (!cJSON_IsString(preset_json) || !preset_json->valuestring || !preset_json->valuestring[0]) {
+        return command_error("missing_param", "preset is required");
+    }
+    const NotifyPreset *preset = nullptr;
+    int preset_idx = -1;
+    for (size_t i = 0; i < sizeof(kNotifyPresets) / sizeof(kNotifyPresets[0]); i++) {
+        if (strcmp(kNotifyPresets[i].name, preset_json->valuestring) == 0) {
+            preset = &kNotifyPresets[i];
+            preset_idx = (int)i;
+            break;
+        }
+    }
+    if (!preset) {
+        return command_error("invalid_params", "unknown preset (info, normal, urgent, critical)");
+    }
+    const char *text = nullptr;
+    cJSON *text_json = cJSON_GetObjectItem(params, "text");
+    if (text_json) {
+        if (!cJSON_IsString(text_json)) {
+            return command_error("invalid_params", "text must be a string");
+        }
+        text = text_json->valuestring;
+    }
+    uint32_t dismiss_after_ms = 0;
+    cJSON *dismiss_json = cJSON_GetObjectItem(params, "dismiss_after_ms");
+    if (dismiss_json) {
+        if (!cJSON_IsNumber(dismiss_json) || dismiss_json->valueint < 0) {
+            return command_error("invalid_params", "dismiss_after_ms must be >= 0");
+        }
+        dismiss_after_ms = (uint32_t)dismiss_json->valueint;
+    }
+    // A new notification replaces the previous one: bump the
+    // generation (the old sound task exits on the mismatch) and play
+    // the haptics for the new preset.
+    const int gen = s_notify_gen.load() + 1;
+    s_notify_gen.store(gen);
+    uint16_t pattern[HAPTIC_MAX_STEPS];
+    size_t count = 0;
+    if (haptics_build_pattern(preset->haptic, -1, -1, pattern, &count)) {
+        haptic_play(pattern, count);
+    }
+    // Show the ring + text. This dismisses any previous notification
+    // (firing its dismiss callback), so clear the stop flag after it
+    // and only then register this notification's dismiss callback.
+    led_status_show_notify(preset->color, preset->flash_ms, text ? text : "", dismiss_after_ms);
+    s_notify_stop.store(false);
+    led_status_set_notify_dismiss_callback(notify_dismiss_cb, nullptr);
+    NotifyCtx *ctx = static_cast<NotifyCtx *>(calloc(1, sizeof(*ctx)));
+    if (!ctx) {
+        return command_error("out_of_memory", "failed to allocate");
+    }
+    ctx->preset = preset_idx;
+    ctx->gen = gen;
+    s_notify_busy.store(true);
+    if (xTaskCreate(notify_sound_task, "notify", 4096, ctx, 4, nullptr) != pdPASS) {
+        free(ctx);
+        s_notify_busy.store(false);
+        return command_error("out_of_memory", "failed to start the sound task");
+    }
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    cJSON_AddStringToObject(result, "preset", preset->name);
+    return result;
+}
+
+cJSON *notify_dismiss_command()
+{
+    const bool active = led_status_notify_active();
+    if (active) {
+        led_status_hide_notify();
+    }
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    cJSON_AddBoolToObject(result, "dismissed", active);
+    return result;
 }
 
 } // namespace
@@ -1464,6 +2152,39 @@ cJSON *MuseLink::commandCallback(
         cJSON *async = cJSON_CreateObject();
         cJSON_AddBoolToObject(async, "_async", true);
         return async;
+    }
+    if (strcmp(command, "voice.stop") == 0) {
+        return voice_stop_command();
+    }
+    if (strcmp(command, "file.list") == 0) {
+        return file_list_command(params);
+    }
+    if (strcmp(command, "file.delete") == 0) {
+        return file_delete_command(params);
+    }
+    if (strcmp(command, "display.sleep") == 0) {
+        return display_sleep_command();
+    }
+    if (strcmp(command, "display.wake") == 0) {
+        return display_wake_command();
+    }
+    if (strcmp(command, "display.show_qr") == 0) {
+        return display_show_qr_command(params);
+    }
+    if (strcmp(command, "device.reboot") == 0) {
+        return device_reboot_command();
+    }
+    if (strcmp(command, "device.info") == 0) {
+        return device_info_command();
+    }
+    if (strcmp(command, "haptics.play") == 0) {
+        return haptics_play_command(params);
+    }
+    if (strcmp(command, "notify.alert") == 0) {
+        return notify_alert_command(params);
+    }
+    if (strcmp(command, "notify.dismiss") == 0) {
+        return notify_dismiss_command();
     }
 
     // Not implemented via Link: device.list_vms / set_vm / reset_vm /

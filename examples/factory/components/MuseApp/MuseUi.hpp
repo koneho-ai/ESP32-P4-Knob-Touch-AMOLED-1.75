@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -156,6 +157,31 @@ public:
     void showText(const char *text, uint32_t duration_ms);
     void hideText();
 
+    /* ---- QR overlay (Link display.show_qr) ----
+     * A full-screen white overlay with a centred QR code, over the
+     * avatar. Dismissed by a tap or by display.show_animation
+     * (imageHide also hides it), like the text overlay. Safe from any
+     * task: the overlay methods take the display lock, which is
+     * recursive. */
+    void showQr(const char *text);
+    void hideQr();
+
+    /* ---- Notification (Link notify.alert) ----
+     * A notification is the text overlay (the message) plus a coloured
+     * ring at the screen edge. Dismissed by a tap on the text, by
+     * display.show_animation, or automatically after duration_ms
+     * (0 = until dismissed). The ring flashes while shown when flash
+     * is set. When the notification is dismissed, the dismiss callback
+     * runs (it stops the notification's sound task). Safe from any
+     * task: the methods take the display lock, which is recursive. */
+    void showNotify(uint32_t color, uint32_t flash_ms, const char *text, uint32_t duration_ms);
+    void hideNotify();
+    bool notifyActive() const
+    {
+        return _notify_active.load();
+    }
+    void setNotifyDismissCallback(void (*cb)(void *), void *ctx);
+
     lv_obj_t *root() const
     {
         return _root;
@@ -231,6 +257,13 @@ private:
     void hideTextLocked();   // with the display lock held, or on the LVGL task
     static void textTimerCallback(lv_timer_t *timer);
     static void textEventCallback(lv_event_t *event);
+    void showQrLocked(const char *text);
+    void hideQrLocked();   // with the display lock held, or on the LVGL task
+    static void qrEventCallback(lv_event_t *event);
+    void showNotifyLocked(uint32_t color, uint32_t flash_ms, const char *text, uint32_t duration_ms);
+    void hideNotifyLocked();   // with the display lock held, or on the LVGL task
+    static void notifyFlashCallback(lv_timer_t *timer);
+    static void notifyTimerCallback(lv_timer_t *timer);
     void updateRing(float now);
     void updateMeter();
     /* Shake -> dizzy: poll the IMU and trigger the dizzy clip on a shake. */
@@ -272,6 +305,16 @@ private:
     lv_obj_t *_text_overlay = nullptr;   // display.show_text overlay (under the image)
     lv_obj_t *_text_label = nullptr;     // its centred wrapped label
     lv_timer_t *_text_timer = nullptr;   // show_text auto-dismiss, one-shot
+    lv_obj_t *_qr_overlay = nullptr;   // display.show_qr overlay (white, under the image)
+    lv_obj_t *_qr_canvas = nullptr;    // its QR canvas
+    uint16_t *_qr_buf = nullptr;       // QR canvas buffer in PSRAM (RGB565)
+    lv_obj_t *_notify_ring = nullptr;  // notify.alert ring (arc at the screen edge)
+    lv_timer_t *_notify_flash_timer = nullptr;   // ring flash toggle, repeating
+    lv_timer_t *_notify_timer = nullptr;         // notify auto-dismiss, one-shot
+    std::atomic<bool> _notify_active{false};   // a notification is on screen
+    bool _notify_flash_on = false;     // flash state (ring currently shown)
+    void (*_notify_dismiss_cb)(void *) = nullptr;   // stops the notify sound task
+    void *_notify_dismiss_ctx = nullptr;
     lv_image_dsc_t _image_dsc = {};
     uint16_t *_image_buf = nullptr;   // 466x466 RGB565 in PSRAM (434,512 bytes)
     SemaphoreHandle_t _image_mutex = nullptr;

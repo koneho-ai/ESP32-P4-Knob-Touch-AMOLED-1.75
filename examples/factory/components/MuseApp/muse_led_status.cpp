@@ -95,4 +95,52 @@ void led_status_hide_text(void)
     }
 }
 
+bool led_status_show_qr(const char *text)
+{
+    esp_brookesia::apps::MuseUi *ui = linkUi();
+    if (!ui || !text || !text[0]) {
+        return false;
+    }
+    ui->showQr(text);
+    return true;
+}
+
+void led_status_hide_qr(void)
+{
+    esp_brookesia::apps::MuseUi *ui = linkUi();
+    if (ui) {
+        ui->hideQr();
+    }
+}
+
+void led_status_show_notify(uint32_t color, uint32_t flash_ms, const char *text, uint32_t duration_ms)
+{
+    esp_brookesia::apps::MuseUi *ui = linkUi();
+    if (ui) {
+        ui->showNotify(color, flash_ms, text, duration_ms);
+    }
+}
+
+void led_status_hide_notify(void)
+{
+    esp_brookesia::apps::MuseUi *ui = linkUi();
+    if (ui) {
+        ui->hideNotify();
+    }
+}
+
+bool led_status_notify_active(void)
+{
+    esp_brookesia::apps::MuseUi *ui = linkUi();
+    return ui && ui->notifyActive();
+}
+
+void led_status_set_notify_dismiss_callback(void (*cb)(void *), void *ctx)
+{
+    esp_brookesia::apps::MuseUi *ui = linkUi();
+    if (ui) {
+        ui->setNotifyDismissCallback(cb, ctx);
+    }
+}
+
 } // extern "C"

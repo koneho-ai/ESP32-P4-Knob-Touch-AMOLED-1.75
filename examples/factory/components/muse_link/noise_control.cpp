@@ -1489,6 +1489,20 @@ static char *build_register_json(void) {
                 " Also returns structured capabilities: board, devices and WASM API discovery."
 #endif
                 , nullptr, nullptr);
+    add_command(commands, "device.reboot",
+                "Reboot the board. Answers {ok:true} first, then restarts "
+                "after a short delay; the reply may or may not arrive "
+                "before the reboot.",
+                nullptr, nullptr);
+    cJSON_AddNumberToObject(
+        cJSON_GetObjectItem(commands, "device.reboot"), "timeout_ms", 10000);
+    add_command(commands, "device.info",
+                "Report the board's current state: the app in the "
+                "foreground, firmware version, uptime, Wi-Fi network and "
+                "IP, SD card free and total space, and free heap and PSRAM.",
+                nullptr, nullptr);
+    cJSON_AddNumberToObject(
+        cJSON_GetObjectItem(commands, "device.info"), "timeout_ms", 10000);
 #if CONFIG_HOMEHUB_TUNNEL
     add_command(commands, "device.discover",
                 "Scan local network for devices (ARP, mDNS, SSDP, SNMP, NetBIOS)",
@@ -1638,6 +1652,29 @@ static char *build_register_json(void) {
                     nullptr, brightness_optional);
         cJSON_AddNumberToObject(
             cJSON_GetObjectItem(commands, "display.set_brightness"), "timeout_ms", 10000);
+        add_command(commands, "display.sleep",
+                    "Turn the screen off (the app keeps running; only the "
+                    "display goes dark). Safe to call repeatedly.",
+                    nullptr, nullptr);
+        cJSON_AddNumberToObject(
+            cJSON_GetObjectItem(commands, "display.sleep"), "timeout_ms", 10000);
+        add_command(commands, "display.wake",
+                    "Turn the screen back on, restoring the brightness "
+                    "that was active before display.sleep. Safe to call "
+                    "repeatedly.",
+                    nullptr, nullptr);
+        cJSON_AddNumberToObject(
+            cJSON_GetObjectItem(commands, "display.wake"), "timeout_ms", 10000);
+        cJSON *qr_required = cJSON_CreateObject();
+        cJSON_AddItemToObject(qr_required, "text",
+                              string_param("URL or text to encode in the QR code."));
+        add_command(commands, "display.show_qr",
+                    "Show a QR code for the text on the screen, large "
+                    "enough to scan. Hides the avatar until a tap or "
+                    "display.show_animation dismisses it.",
+                    qr_required, nullptr);
+        cJSON_AddNumberToObject(
+            cJSON_GetObjectItem(commands, "display.show_qr"), "timeout_ms", 10000);
     }
 #endif
 
@@ -1696,6 +1733,86 @@ static char *build_register_json(void) {
                 write_required, write_optional);
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "file.write"), "timeout_ms", 30000);
+    cJSON *list_required = cJSON_CreateObject();
+    cJSON_AddItemToObject(list_required, "path",
+                          string_param("Directory on the SD card, under "
+                                       "/sdcard/, e.g. /sdcard/avatar/."));
+    add_command(commands, "file.list",
+                "List the files in a directory on the SD card, with sizes. "
+                "At most 200 entries, sorted by name; a truncated flag "
+                "says when there are more.",
+                list_required, nullptr);
+    cJSON_AddNumberToObject(
+        cJSON_GetObjectItem(commands, "file.list"), "timeout_ms", 30000);
+    cJSON *delete_required = cJSON_CreateObject();
+    cJSON_AddItemToObject(delete_required, "path",
+                          string_param("File or empty directory on the SD "
+                                       "card, under /sdcard/."));
+    add_command(commands, "file.delete",
+                "Delete a file from the SD card, or an empty directory. A "
+                "non-empty directory is refused.",
+                delete_required, nullptr);
+    cJSON_AddNumberToObject(
+        cJSON_GetObjectItem(commands, "file.delete"), "timeout_ms", 30000);
+
+    // Haptics (DRV8837 vibration motor) and notifications. The motor
+    // is on/off only, so intensity is timing: a stronger feel is a
+    // longer on-time.
+    cJSON *haptic_required = cJSON_CreateObject();
+    cJSON_AddItemToObject(haptic_required, "preset",
+                          string_param("tap, pulse, long, double, triple, "
+                                       "soft, or strong."));
+    cJSON *haptic_optional = cJSON_CreateObject();
+    cJSON *haptic_intensity = cJSON_CreateObject();
+    cJSON_AddStringToObject(haptic_intensity, "type", "integer");
+    cJSON_AddStringToObject(haptic_intensity, "description",
+                            "Override the preset's intensity, 0-100.");
+    cJSON_AddItemToObject(haptic_optional, "intensity", haptic_intensity);
+    cJSON *haptic_duration = cJSON_CreateObject();
+    cJSON_AddStringToObject(haptic_duration, "type", "integer");
+    cJSON_AddStringToObject(haptic_duration, "description",
+                            "Override the preset's on-time, in milliseconds.");
+    cJSON_AddItemToObject(haptic_optional, "duration_ms", haptic_duration);
+    add_command(commands, "haptics.play",
+                "Vibrate the haptic motor with a preset: tap (short light "
+                "tap), pulse (single medium pulse), long (long vibration), "
+                "double (two pulses), triple (three pulses), soft (gentle "
+                "short buzz), strong (strong long buzz).",
+                haptic_required, haptic_optional);
+    cJSON_AddNumberToObject(
+        cJSON_GetObjectItem(commands, "haptics.play"), "timeout_ms", 10000);
+    cJSON *notify_required = cJSON_CreateObject();
+    cJSON_AddItemToObject(notify_required, "preset",
+                          string_param("info, normal, urgent, or critical."));
+    cJSON *notify_optional = cJSON_CreateObject();
+    cJSON_AddItemToObject(notify_optional, "text",
+                          string_param("Message to show on screen."));
+    cJSON *notify_dismiss = cJSON_CreateObject();
+    cJSON_AddStringToObject(notify_dismiss, "type", "integer");
+    cJSON_AddStringToObject(notify_dismiss, "description",
+                            "Auto-dismiss after this many milliseconds; 0 "
+                            "(the default) stays until tapped.");
+    cJSON_AddItemToObject(notify_optional, "dismiss_after_ms", notify_dismiss);
+    add_command(commands, "notify.alert",
+                "Show a notification: haptics + a tone + a coloured ring "
+                "at the screen edge, with an optional message. info is a "
+                "soft tap, a single chime and a steady cyan ring; normal a "
+                "medium pulse, a two-note chime and a steady green ring; "
+                "urgent a double pulse, a rising three-note tone and a "
+                "pulsing orange ring; critical a repeating triple buzz, a "
+                "repeating alarm tone and a rapidly flashing red ring. A "
+                "tap always dismisses it; dismiss_after_ms auto-dismisses "
+                "after that time (0 = until tapped).",
+                notify_required, notify_optional);
+    cJSON_AddNumberToObject(
+        cJSON_GetObjectItem(commands, "notify.alert"), "timeout_ms", 10000);
+    add_command(commands, "notify.dismiss",
+                "Clear the notification currently showing (ring, sound "
+                "and haptics stop, the avatar comes back). Returns "
+                "dismissed false when nothing was showing.",
+                nullptr, nullptr);
+    cJSON_AddNumberToObject(
+        cJSON_GetObjectItem(commands, "notify.dismiss"), "timeout_ms", 10000);
 
 #if CONFIG_MUSE_WASM_APPS
     muse_apps_advertise(commands);   // app.run and app.stop
@@ -1723,6 +1840,13 @@ static char *build_register_json(void) {
                 play_required, nullptr);
     cJSON_AddNumberToObject(
         cJSON_GetObjectItem(commands, "voice.play_url"), "timeout_ms", 150000);
+    add_command(commands, "voice.stop",
+                "Stop a voice.play_url playback in progress. Returns "
+                "stopped true when something was playing, false when "
+                "nothing was.",
+                nullptr, nullptr);
+    cJSON_AddNumberToObject(
+        cJSON_GetObjectItem(commands, "voice.stop"), "timeout_ms", 10000);
 #endif
 
 #if CONFIG_HOMEHUB_SENSECAP_SENSORS

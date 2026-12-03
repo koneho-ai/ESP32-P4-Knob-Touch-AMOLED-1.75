@@ -27,6 +27,7 @@ extern "C" {
 #include "muse_mem.h"     // MUSE_BIG_CAPS
 #include "muse_pixel.h"   // the avatar renderer
 #include "esp_random.h"     // tap-reaction random clip pick
+#include "qrcodegen.h"    // display.show_qr (Nayuki, MIT)
 }
 
 namespace esp_brookesia::apps {
@@ -107,6 +108,7 @@ bool s_cells_valid = false;
 bool s_muse_dec_inited = false;
 lv_obj_t *s_canvas = nullptr;   /* the avatar image object, while the UI is up */
 lv_obj_t *s_ring_obj = nullptr; /* the progress ring, while the UI is up */
+static uint16_t s_qr_dummy_buf[1] = {0xFFFF}; /* 1x1 canvas buffer while no QR is shown */
 
 lv_result_t muse_dec_info(lv_image_decoder_t *dec, lv_image_decoder_dsc_t *dsc, lv_image_header_t *header)
 {
@@ -420,6 +422,26 @@ bool MuseUi::create(
                         static_cast<lv_event_code_t>(LV_EVENT_DRAW_MAIN | LV_EVENT_PREPROCESS), nullptr);
     s_ring_obj = _ring;
 
+    // The notification ring (Link notify.alert): a thicker coloured arc
+    // at the screen edge, over the progress ring. The indicator is the
+    // full circle; the background arc is transparent so only the
+    // coloured ring shows. Hidden until a notification shows it.
+    _notify_ring = lv_arc_create(_root);
+    lv_obj_set_size(_notify_ring, kRingPx, kRingPx);
+    lv_obj_center(_notify_ring);
+    lv_arc_set_bg_angles(_notify_ring, 0, 360);
+    lv_arc_set_rotation(_notify_ring, 270);
+    lv_arc_set_range(_notify_ring, 0, kRingRange);
+    lv_arc_set_value(_notify_ring, kRingRange);
+    lv_obj_remove_style(_notify_ring, nullptr, LV_PART_KNOB);
+    lv_obj_remove_flag(_notify_ring, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_arc_width(_notify_ring, 10, LV_PART_MAIN);
+    lv_obj_set_style_arc_opa(_notify_ring, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(_notify_ring, 10, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(_notify_ring, lv_color_hex(0xffffff), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(_notify_ring, false, LV_PART_INDICATOR);
+    lv_obj_add_flag(_notify_ring, LV_OBJ_FLAG_HIDDEN);
+
     /*
      * Full layout, from the bottom up (offsets from the centre): two caption
      * lines as low as the ring leaves them room, the level meter, then Muse,
@@ -597,6 +619,24 @@ bool MuseUi::create(
     lv_obj_center(_text_label);
     lv_obj_add_event_cb(_text_overlay, textEventCallback, LV_EVENT_SHORT_CLICKED, this);
 
+    // QR overlay (Link display.show_qr): a full-screen white container
+    // with a centred QR canvas, over the avatar. Created after the text
+    // overlay so it sits above it; hidden until showQr. The canvas
+    // starts on a 1x1 dummy buffer; showQrLocked swaps in the real
+    // PSRAM buffer for the encoded modules.
+    _qr_overlay = lv_obj_create(_root);
+    lv_obj_remove_style_all(_qr_overlay);
+    lv_obj_set_size(_qr_overlay, kScreenPx, kScreenPx);
+    lv_obj_center(_qr_overlay);
+    lv_obj_set_style_bg_color(_qr_overlay, lv_color_white(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_qr_overlay, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_add_flag(_qr_overlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(_qr_overlay, LV_OBJ_FLAG_HIDDEN);
+    _qr_canvas = lv_canvas_create(_qr_overlay);
+    lv_canvas_set_buffer(_qr_canvas, s_qr_dummy_buf, 1, 1, LV_COLOR_FORMAT_RGB565);
+    lv_obj_center(_qr_canvas);
+    lv_obj_add_event_cb(_qr_overlay, qrEventCallback, LV_EVENT_SHORT_CLICKED, this);
+
     // A downloaded image (Link display.*): over everything on the screen,
     // dismissed by a tap. Created last so it sits on top; hidden until the
     // first rectangle arrives (imageSync unhides it on the frame tick).
@@ -666,11 +706,19 @@ void MuseUi::destroyView()
     }
     imageHideLocked();
     hideTextLocked();
+    hideQrLocked();
+    hideNotifyLocked();
     if (_root) {
         lv_obj_delete(_root);
         _root = nullptr;
     }
     _ring = nullptr;
+    _notify_ring = nullptr;
+    _notify_flash_timer = nullptr;
+    _notify_timer = nullptr;
+    _notify_active.store(false);
+    _notify_dismiss_cb = nullptr;
+    _notify_dismiss_ctx = nullptr;
     _avatar = nullptr;
     _video_bg = nullptr;
     _call_btn = nullptr;
@@ -681,6 +729,9 @@ void MuseUi::destroyView()
     _image = nullptr;
     _text_overlay = nullptr;
     _text_label = nullptr;
+    _qr_overlay = nullptr;
+    _qr_canvas = nullptr;
+    _qr_buf = nullptr;
     _state_label = nullptr;
     _caption = nullptr;
     _hint_label = nullptr;
@@ -956,8 +1007,10 @@ void MuseUi::imageHideLocked()
     }
     xSemaphoreGive(_image_mutex);
     // display.show_animation brings the avatar back: it clears the text
-    // overlay too, not just the image.
+    // overlay, the QR overlay and any notification too, not just the image.
     hideTextLocked();
+    hideQrLocked();
+    hideNotifyLocked();
 }
 
 void MuseUi::showText(const char *text, uint32_t duration_ms)
@@ -1011,6 +1064,235 @@ void MuseUi::hideTextLocked()
     }
 }
 
+// ---- QR overlay (Link display.show_qr) ----
+
+void MuseUi::showQr(const char *text)
+{
+    if (!text || !text[0]) {
+        return;
+    }
+    if (!board_display_lock(-1)) {
+        return;
+    }
+    showQrLocked(text);
+    board_display_unlock();
+}
+
+void MuseUi::showQrLocked(const char *text)
+{
+    if (!_qr_overlay || !_qr_canvas) {
+        return;
+    }
+    // The QR replaces any other overlay, so the avatar stays hidden
+    // behind exactly one overlay.
+    imageHideLocked();
+    hideTextLocked();
+    hideQrLocked();   // drops a previous QR buffer
+    // Encode the QR (Nayuki qrcodegen, error correction medium so it
+    // still scans with a little damage). Both buffers live on the heap.
+    uint8_t *tmp = (uint8_t *)heap_caps_malloc(qrcodegen_BUFFER_LEN_MAX,
+                                              MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    uint8_t *qr = (uint8_t *)heap_caps_malloc(qrcodegen_BUFFER_LEN_MAX,
+                                             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!tmp || !qr) {
+        heap_caps_free(tmp);
+        heap_caps_free(qr);
+        return;
+    }
+    bool ok = qrcodegen_encodeText(text, tmp, qr, qrcodegen_Ecc_MEDIUM, qrcodegen_VERSION_MIN,
+                                   qrcodegen_VERSION_MAX, qrcodegen_Mask_AUTO, true);
+    heap_caps_free(tmp);
+    if (!ok) {
+        heap_caps_free(qr);
+        return;
+    }
+    const int modules = qrcodegen_getSize(qr);
+    // Scale the modules to fit the round screen with a 4-module quiet
+    // zone around the code (the overlay is white, so the zone blends).
+    // size = scale * (modules + 8) stays under ~440 px.
+    int scale = 440 / (modules + 8);
+    if (scale < 2) {
+        scale = 2;
+    }
+    if (scale > 16) {
+        scale = 16;
+    }
+    const int qz = 4 * scale;
+    const int size = modules * scale + 2 * qz;
+    _qr_buf = (uint16_t *)heap_caps_malloc((size_t)size * size * 2, MALLOC_CAP_SPIRAM);
+    if (!_qr_buf) {
+        heap_caps_free(qr);
+        return;
+    }
+    for (int i = 0; i < size * size; i++) {
+        _qr_buf[i] = 0xFFFF;   // white
+    }
+    for (int y = 0; y < modules; y++) {
+        for (int x = 0; x < modules; x++) {
+            if (!qrcodegen_getModule(qr, x, y)) {
+                continue;
+            }
+            for (int dy = 0; dy < scale; dy++) {
+                uint16_t *row = _qr_buf + (y * scale + qz + dy) * size + (x * scale + qz);
+                for (int dx = 0; dx < scale; dx++) {
+                    row[dx] = 0x0000;   // black
+                }
+            }
+        }
+    }
+    heap_caps_free(qr);
+    lv_canvas_set_buffer(_qr_canvas, _qr_buf, size, size, LV_COLOR_FORMAT_RGB565);
+    lv_obj_set_size(_qr_canvas, size, size);
+    lv_obj_center(_qr_canvas);
+    lv_obj_remove_flag(_qr_overlay, LV_OBJ_FLAG_HIDDEN);
+}
+
+void MuseUi::hideQr()
+{
+    if (!board_display_lock(-1)) {
+        return;
+    }
+    hideQrLocked();
+    board_display_unlock();
+}
+
+void MuseUi::hideQrLocked()
+{
+    if (_qr_overlay) {
+        lv_obj_add_flag(_qr_overlay, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (_qr_canvas) {
+        // Point the canvas at the dummy buffer before freeing the real
+        // one, so it never references freed memory.
+        lv_canvas_set_buffer(_qr_canvas, s_qr_dummy_buf, 1, 1, LV_COLOR_FORMAT_RGB565);
+    }
+    if (_qr_buf) {
+        heap_caps_free(_qr_buf);
+        _qr_buf = nullptr;
+    }
+}
+
+void MuseUi::qrEventCallback(lv_event_t *event)
+{
+    auto *instance = static_cast<MuseUi *>(lv_event_get_user_data(event));
+    if (!instance || lv_event_get_code(event) != LV_EVENT_SHORT_CLICKED) {
+        return;
+    }
+    // A tap dismisses the QR — and must not also reach the root's
+    // SHORT_CLICKED handler (which would start a talk): stop the event
+    // bubbling here, as the text tap does.
+    lv_event_stop_bubbling(event);
+    instance->hideQrLocked();
+}
+
+// ---- Notification (Link notify.alert) ----
+
+void MuseUi::showNotify(uint32_t color, uint32_t flash_ms, const char *text, uint32_t duration_ms)
+{
+    if (!board_display_lock(-1)) {
+        return;
+    }
+    showNotifyLocked(color, flash_ms, text, duration_ms);
+    board_display_unlock();
+}
+
+void MuseUi::showNotifyLocked(uint32_t color, uint32_t flash_ms, const char *text,
+                              uint32_t duration_ms)
+{
+    if (!_notify_ring) {
+        return;
+    }
+    // A new notification replaces the previous one (its sound task is
+    // stopped by the dismiss callback below).
+    hideNotifyLocked();
+    if (text && text[0]) {
+        // No text timer: the notify timer owns dismissal.
+        showTextLocked(text, 0);
+    }
+    lv_obj_set_style_arc_color(_notify_ring, lv_color_hex(color), LV_PART_INDICATOR);
+    lv_obj_remove_flag(_notify_ring, LV_OBJ_FLAG_HIDDEN);
+    _notify_active.store(true);
+    _notify_flash_on = true;
+    if (flash_ms > 0) {
+        _notify_flash_timer = lv_timer_create(notifyFlashCallback, flash_ms, this);
+    }
+    if (duration_ms > 0) {
+        _notify_timer = lv_timer_create(notifyTimerCallback, duration_ms, this);
+        if (_notify_timer) {
+            lv_timer_set_repeat_count(_notify_timer, 1);
+        }
+    }
+}
+
+void MuseUi::hideNotify()
+{
+    if (!board_display_lock(-1)) {
+        return;
+    }
+    hideNotifyLocked();
+    board_display_unlock();
+}
+
+void MuseUi::hideNotifyLocked()
+{
+    if (_notify_flash_timer) {
+        lv_timer_delete(_notify_flash_timer);
+        _notify_flash_timer = nullptr;
+    }
+    if (_notify_timer) {
+        lv_timer_delete(_notify_timer);
+        _notify_timer = nullptr;
+    }
+    if (_notify_ring) {
+        lv_obj_add_flag(_notify_ring, LV_OBJ_FLAG_HIDDEN);
+    }
+    const bool was_active = _notify_active.load();
+    _notify_active.store(false);
+    _notify_flash_on = false;
+    hideTextLocked();
+    // Stop the notification's sound task (if one is running). Clear the
+    // callback first so a re-entrant hide cannot call it twice.
+    if (was_active && _notify_dismiss_cb) {
+        auto cb = _notify_dismiss_cb;
+        void *ctx = _notify_dismiss_ctx;
+        _notify_dismiss_cb = nullptr;
+        _notify_dismiss_ctx = nullptr;
+        cb(ctx);
+    }
+}
+
+void MuseUi::setNotifyDismissCallback(void (*cb)(void *), void *ctx)
+{
+    _notify_dismiss_cb = cb;
+    _notify_dismiss_ctx = ctx;
+}
+
+void MuseUi::notifyFlashCallback(lv_timer_t *timer)
+{
+    auto *instance = static_cast<MuseUi *>(lv_timer_get_user_data(timer));
+    if (!instance || !instance->_notify_ring) {
+        return;
+    }
+    instance->_notify_flash_on = !instance->_notify_flash_on;
+    if (instance->_notify_flash_on) {
+        lv_obj_remove_flag(instance->_notify_ring, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(instance->_notify_ring, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void MuseUi::notifyTimerCallback(lv_timer_t *timer)
+{
+    auto *instance = static_cast<MuseUi *>(lv_timer_get_user_data(timer));
+    if (!instance) {
+        return;
+    }
+    // One-shot: the timer deletes itself after this call, so clear the
+    // handle first and hide without touching the timer.
+    instance->_notify_timer = nullptr;
+    instance->hideNotifyLocked();
+}
+
 void MuseUi::textTimerCallback(lv_timer_t *timer)
 {
     auto *instance = static_cast<MuseUi *>(lv_timer_get_user_data(timer));
@@ -1033,9 +1315,14 @@ void MuseUi::textEventCallback(lv_event_t *event)
     }
     // A tap dismisses the text — and must not also reach the root's
     // SHORT_CLICKED handler (which would start a talk): stop the event
-    // bubbling here, as the image tap does.
+    // bubbling here, as the image tap does. While a notification is
+    // showing, the tap dismisses the whole notification instead.
     lv_event_stop_bubbling(event);
-    instance->hideTextLocked();
+    if (instance->_notify_active.load()) {
+        instance->hideNotifyLocked();
+    } else {
+        instance->hideTextLocked();
+    }
 }
 
 /* Each frame: shows a new image and redraws what the download changed. */
