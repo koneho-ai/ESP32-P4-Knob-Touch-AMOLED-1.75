@@ -13,6 +13,7 @@
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
 #include "esp_lcd_types.h"
+#include "esp_lcd_panel_io.h"
 #include "esp_lcd_touch.h"
 #include "esp_lv_adapter.h"
 
@@ -58,6 +59,7 @@ int board_display_brightness_get(void);
 esp_err_t board_display_backlight_on(void);
 esp_err_t board_display_backlight_off(void);
 esp_lcd_panel_handle_t board_display_get_panel_handle(void);
+esp_lcd_panel_io_handle_t board_display_get_panel_io_handle(void);
 esp_lcd_touch_handle_t board_display_get_touch_handle(void);
 lv_indev_t *board_display_get_input_dev(void);
 
