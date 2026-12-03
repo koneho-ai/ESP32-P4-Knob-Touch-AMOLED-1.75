@@ -1073,7 +1073,8 @@ static bool begin_call(uint32_t gen)
     muse_vc_uuid(rnd, id);
     char admission[MUSE_VC_ADMISSION_MAX];
     const char *device = muse_voice_call_device_id();
-    if (!muse_vc_admission(id, device ? device : "", GREETING, admission, sizeof(admission)) ||
+    if (!muse_vc_admission(id, device ? device : "", MUSE_GADGET_SESSION_ID, GREETING, admission,
+                          sizeof(admission)) ||
         strlcat(admission, MUSE_VC_CAPABILITY_OFFER, sizeof(admission)) >= sizeof(admission)) {
         emit(MUSE_VOICE_CALL_EV_ENDED, "CALL FAILED");
         return true;
@@ -1096,8 +1097,12 @@ static bool begin_call(uint32_t gen)
     s_drop = false;
     s_end_was_sent = s_end_final = false;
     s_bad_lines = s_bad_audio = s_dropped_audio = s_frames_out = 0;
-    char path[96];
-    snprintf(path, sizeof(path), "/voice/realtime?call_id=%s", id);
+    // The session_id routes the call to the gadget's dedicated side chat,
+    // the same id text turns send; the admission event carries it too.
+    // 24 ("/voice/realtime?call_id=") + 36 (call id) + 12 ("&session_id=")
+    // + 36 (session id) + NUL = 109, so 128 leaves headroom.
+    char path[128];
+    snprintf(path, sizeof(path), "/voice/realtime?call_id=%s&session_id=%s", id, MUSE_GADGET_SESSION_ID);
     s_media_id = muse_session_call_open(true, path, "application/x-ndjson; charset=utf-8", admission, false);
     if (!s_media_id) {
         take(muse_vc_call_lost(&s_call, now));
