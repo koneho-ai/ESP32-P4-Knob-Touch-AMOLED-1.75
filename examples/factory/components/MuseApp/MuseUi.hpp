@@ -146,6 +146,16 @@ public:
     void imageDone();
     void imageHide();
 
+    /* ---- Text overlay (Link display.show_text) ----
+     * A full-screen text overlay over the avatar, like the image
+     * overlay but rendered by LVGL (large centred wrapped text).
+     * Dismissed by a tap, by display.show_animation (imageHide also
+     * hides it), or automatically after duration_ms (0 = until
+     * dismissed). Safe from any task: the overlay methods take the
+     * display lock, which is recursive. */
+    void showText(const char *text, uint32_t duration_ms);
+    void hideText();
+
     lv_obj_t *root() const
     {
         return _root;
@@ -217,6 +227,10 @@ private:
     void refreshSpeakingClip();
     void imageSync();
     void imageHideLocked();   // with the display lock held, or on the LVGL task
+    void showTextLocked(const char *text, uint32_t duration_ms);
+    void hideTextLocked();   // with the display lock held, or on the LVGL task
+    static void textTimerCallback(lv_timer_t *timer);
+    static void textEventCallback(lv_event_t *event);
     void updateRing(float now);
     void updateMeter();
     /* Shake -> dizzy: poll the IMU and trigger the dizzy clip on a shake. */
@@ -255,6 +269,9 @@ private:
     lv_obj_t *_caption_scrim = nullptr;   // dark scrim behind the caption, video only
     lv_obj_t *_gear = nullptr;   // settings entry, top right
     lv_obj_t *_image = nullptr;   // downloaded image overlay, over everything
+    lv_obj_t *_text_overlay = nullptr;   // display.show_text overlay (under the image)
+    lv_obj_t *_text_label = nullptr;     // its centred wrapped label
+    lv_timer_t *_text_timer = nullptr;   // show_text auto-dismiss, one-shot
     lv_image_dsc_t _image_dsc = {};
     uint16_t *_image_buf = nullptr;   // 466x466 RGB565 in PSRAM (434,512 bytes)
     SemaphoreHandle_t _image_mutex = nullptr;

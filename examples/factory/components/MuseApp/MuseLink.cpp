@@ -11,10 +11,12 @@
 
 #include "MuseLink.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <strings.h>
+#include <sys/stat.h>
 
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
@@ -23,7 +25,23 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 #include "wifi_service.h"
+
+#include "audio_service.h"
+#include "board_app.h"
+#include "imu_service.h"
+#include "knob_service.h"
+
+/* minimp3 symbols are renamed (muse_mp3dec_*) — see muse_chat_session.cpp:
+ * the factory firmware also links esp_audio_codec, whose prebuilt MP3
+ * decoder embeds the same minimp3, so unrenamed definitions collide at
+ * link time. minimp3.c applies the same defines; the types are unaffected. */
+#define mp3dec_init muse_mp3dec_init
+#define mp3dec_decode_frame muse_mp3dec_decode_frame
+#include "minimp3.h"
+#include "muse_voice_call_core.h"   // muse_vc_resampler_* (linear resampler)
 
 extern "C" {
 #include "cJSON.h"
@@ -40,7 +58,6 @@ extern "C" {
 #include "muse_settings.h"
 #include "muse_wakeword_glue.h"
 #include "noise_control.h"
-#include "audio_service.h"
 
 namespace esp_brookesia::apps {
 
@@ -97,9 +114,13 @@ void draw_url_done(const image_fetch_result_t *r, void *user)
 // images for display.draw_url; this reuses the same esp_http_client
 // transport (same timeouts, redirect and scheme rules as image_fetch)
 // but writes the bytes to a temp file instead of decoding them, then
-// renames it over the clip. The rename is atomic on FATFS, and a clip
-// that is open for playback keeps its old content until it reopens
-// (FATFS_FS_LOCK=0), so a download never corrupts a playing clip.
+// removes the old clip and renames the temp file over it. FatFs
+// rename() does NOT replace an existing file (FR_EXIST), so the remove
+// is required; the video player holds the clip open through
+// media_reader, and with FF_FS_LOCK=0 the remove is not blocked by the
+// open handle — a clip that is open for playback keeps its old content
+// until it reopens at the loop end, when it picks up the new clip, so a
+// download never corrupts a playing clip.
 //
 // Only the clip name is caller-controlled: it is validated
 // (file_download_name_ok) and the directory and the .avi extension are
@@ -305,6 +326,21 @@ void file_download_task(void *arg)
             message = "failed writing to the SD card";
             ok = false;
         }
+        // FatFs rename() does NOT replace an existing file: f_rename
+        // returns FR_EXIST when the destination already exists (ff.c),
+        // so renaming over a clip that is already on the card always
+        // fails. Remove the old clip first; the video player holds the
+        // clip open through media_reader, and with FF_FS_LOCK=0 the
+        // remove is not blocked by the open handle — the player keeps
+        // reading the old clusters until it reopens at the loop end,
+        // when it picks up the new clip. (This was the "could not
+        // replace the clip" failure: the destination existed, not the
+        // open file.)
+        if (ok && remove(dest_path) != 0 && errno != ENOENT) {
+            code = "io_error";
+            message = "could not replace the clip";
+            ok = false;
+        }
         if (ok && rename(tmp_path, dest_path) != 0) {
             code = "io_error";
             message = "could not replace the clip";
@@ -438,6 +474,757 @@ cJSON *wakeword_disable_command()
     return result;
 }
 
+// ---- display.show_text ----
+//
+// Shows text on the screen as a full-screen overlay over the avatar,
+// rendered by LVGL (large centred wrapped text) through the led_status
+// shim, mirroring the image overlay's dismissal: a tap, or
+// display.show_animation, brings the avatar back. duration_ms > 0
+// dismisses it automatically after that time.
+
+cJSON *display_show_text_command(cJSON *params)
+{
+    cJSON *text = cJSON_GetObjectItem(params, "text");
+    cJSON *duration = cJSON_GetObjectItem(params, "duration_ms");
+    if (!cJSON_IsString(text) || !text->valuestring || !text->valuestring[0]) {
+        return command_error("missing_param", "text is required");
+    }
+    uint32_t duration_ms = 0;
+    if (duration) {
+        if (!cJSON_IsNumber(duration) || duration->valueint < 0) {
+            return command_error("invalid_params", "duration_ms must be >= 0");
+        }
+        duration_ms = (uint32_t)duration->valueint;
+    }
+    if (!led_status_show_text(text->valuestring, duration_ms)) {
+        return command_error("no_display", "the display is not available");
+    }
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    return result;
+}
+
+// ---- sensors.read ----
+//
+// The board's live sensors, in the SDK's sensors.read shape (each
+// reading with a value and a unit; null when it has no reading). The
+// P4's sensors are the QMI8658 IMU (accel, gyro, temperature) and the
+// rotary knob (cumulative position since boot and the direction of the
+// last turn). The IMU only samples while the Muse app is visible
+// (MuseUi starts it), so its readings are null when the app is down.
+
+cJSON *sensors_read_command()
+{
+    cJSON *result = cJSON_CreateObject();
+    cJSON *payload = cJSON_CreateObject();
+    if (!result || !payload) {
+        cJSON_Delete(result);
+        cJSON_Delete(payload);
+        return command_error("out_of_memory", "failed to allocate sensor result");
+    }
+    imu_sample_t sample{};
+    bool imu_ok = imu_service_get(&sample) == ESP_OK;
+    if (imu_ok) {
+        cJSON *accel = cJSON_AddObjectToObject(payload, "accel");
+        cJSON_AddNumberToObject(accel, "x", sample.accel[0]);
+        cJSON_AddNumberToObject(accel, "y", sample.accel[1]);
+        cJSON_AddNumberToObject(accel, "z", sample.accel[2]);
+        cJSON_AddStringToObject(accel, "unit", "g");
+        cJSON *gyro = cJSON_AddObjectToObject(payload, "gyro");
+        cJSON_AddNumberToObject(gyro, "x", sample.gyro[0]);
+        cJSON_AddNumberToObject(gyro, "y", sample.gyro[1]);
+        cJSON_AddNumberToObject(gyro, "z", sample.gyro[2]);
+        cJSON_AddStringToObject(gyro, "unit", "deg/s");
+        cJSON *temp = cJSON_AddObjectToObject(payload, "temperature");
+        cJSON_AddNumberToObject(temp, "value", sample.temperature);
+        cJSON_AddStringToObject(temp, "unit", "C");
+    } else {
+        cJSON_AddNullToObject(payload, "accel");
+        cJSON_AddNullToObject(payload, "gyro");
+        cJSON_AddNullToObject(payload, "temperature");
+    }
+    cJSON *knob = cJSON_AddObjectToObject(payload, "knob");
+    cJSON_AddNumberToObject(knob, "position", knob_service_position());
+    cJSON_AddNumberToObject(knob, "direction", knob_service_last_direction());
+    cJSON_AddStringToObject(knob, "unit", "steps");
+    cJSON_AddBoolToObject(result, "ok", true);
+    cJSON_AddItemToObject(result, "payload", payload);
+    return result;
+}
+
+// ---- file.read / file.write (SD card text files) ----
+
+constexpr size_t kSdTextMaxBytes = 64 * 1024;   // 64 KB cap, both directions
+
+// The path must stay under /sdcard/ and must not contain ".." (any
+// occurrence is rejected, so no traversal trick can escape the card).
+bool sd_path_ok(const char *path)
+{
+    if (!path || strncmp(path, "/sdcard/", 8) != 0) {
+        return false;
+    }
+    if (path[8] == '\0') {
+        return false;   // "/sdcard/" itself is a directory, not a file
+    }
+    return strstr(path, "..") == nullptr;
+}
+
+// Compact UTF-8 validation: every byte must belong to a well-formed
+// sequence (no overlong forms, no surrogates, no bytes past U+10FFFF).
+// A NUL byte fails it too, so binary files are rejected as not_text.
+bool utf8_valid(const uint8_t *data, size_t len)
+{
+    size_t i = 0;
+    while (i < len) {
+        uint8_t c = data[i];
+        if (c == 0) {
+            return false;
+        }
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        size_t extra = 0;
+        uint32_t cp = 0;
+        uint32_t min_cp = 0;
+        if ((c & 0xE0) == 0xC0) {
+            extra = 1;
+            cp = c & 0x1F;
+            min_cp = 0x80;
+        } else if ((c & 0xF0) == 0xE0) {
+            extra = 2;
+            cp = c & 0x0F;
+            min_cp = 0x800;
+        } else if ((c & 0xF8) == 0xF0) {
+            extra = 3;
+            cp = c & 0x07;
+            min_cp = 0x10000;
+        } else {
+            return false;
+        }
+        if (i + extra >= len) {
+            return false;
+        }
+        for (size_t k = 1; k <= extra; k++) {
+            uint8_t cc = data[i + k];
+            if ((cc & 0xC0) != 0x80) {
+                return false;
+            }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (cp < min_cp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            return false;
+        }
+        i += extra + 1;
+    }
+    return true;
+}
+
+// Creates every parent directory of path that lies under /sdcard/
+// (e.g. /sdcard/a/b/c.txt creates /sdcard/a and /sdcard/a/b).
+// Directories that already exist are fine.
+bool sd_mkdir_parents(const char *path)
+{
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s", path);
+    for (char *slash = strchr(buf + 8, '/'); slash; slash = strchr(slash + 1, '/')) {
+        *slash = '\0';
+        if (mkdir(buf, 0777) != 0 && errno != EEXIST) {
+            return false;
+        }
+        *slash = '/';
+    }
+    return true;
+}
+
+cJSON *file_read_command(cJSON *params)
+{
+    cJSON *path = cJSON_GetObjectItem(params, "path");
+    if (!cJSON_IsString(path) || !path->valuestring || !path->valuestring[0]) {
+        return command_error("missing_param", "path is required");
+    }
+    if (!sd_path_ok(path->valuestring)) {
+        return command_error("invalid_params", "path must be a file under /sdcard/ without '..'");
+    }
+    FILE *f = fopen(path->valuestring, "rb");
+    if (!f) {
+        return command_error("not_found", "cannot open the file");
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return command_error("io_error", "cannot read the file");
+    }
+    long size = ftell(f);
+    if (size < 0) {
+        fclose(f);
+        return command_error("io_error", "cannot read the file");
+    }
+    if ((size_t)size > kSdTextMaxBytes) {
+        fclose(f);
+        return command_error("too_large", "file is larger than 64 KB");
+    }
+    rewind(f);
+    char *buf = static_cast<char *>(malloc((size_t)size + 1));
+    if (!buf) {
+        fclose(f);
+        return command_error("out_of_memory", "failed to allocate");
+    }
+    size_t n = fread(buf, 1, (size_t)size, f);
+    fclose(f);
+    if (n != (size_t)size) {
+        free(buf);
+        return command_error("io_error", "cannot read the file");
+    }
+    buf[n] = '\0';
+    if (!utf8_valid(reinterpret_cast<const uint8_t *>(buf), n)) {
+        free(buf);
+        return command_error("not_text", "file is not valid UTF-8 text");
+    }
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    cJSON_AddStringToObject(result, "path", path->valuestring);
+    cJSON_AddNumberToObject(result, "bytes", (double)n);
+    cJSON_AddStringToObject(result, "content", buf);
+    free(buf);
+    return result;
+}
+
+cJSON *file_write_command(cJSON *params)
+{
+    cJSON *path = cJSON_GetObjectItem(params, "path");
+    cJSON *content = cJSON_GetObjectItem(params, "content");
+    cJSON *append = cJSON_GetObjectItem(params, "append");
+    if (!cJSON_IsString(path) || !path->valuestring || !path->valuestring[0]) {
+        return command_error("missing_param", "path is required");
+    }
+    if (!cJSON_IsString(content) || !content->valuestring) {
+        return command_error("missing_param", "content is required");
+    }
+    if (!sd_path_ok(path->valuestring)) {
+        return command_error("invalid_params", "path must be a file under /sdcard/ without '..'");
+    }
+    size_t len = strlen(content->valuestring);
+    if (len > kSdTextMaxBytes) {
+        return command_error("too_large", "content is larger than 64 KB");
+    }
+    bool do_append = cJSON_IsTrue(append);
+    if (!sd_mkdir_parents(path->valuestring)) {
+        return command_error("io_error", "cannot create the parent directory");
+    }
+    FILE *f = fopen(path->valuestring, do_append ? "ab" : "wb");
+    if (!f) {
+        return command_error("io_error", "cannot open the file for writing");
+    }
+    bool ok = len == 0 || fwrite(content->valuestring, 1, len, f) == len;
+    if (fclose(f) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        return command_error("io_error", "failed writing to the SD card");
+    }
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    cJSON_AddStringToObject(result, "path", path->valuestring);
+    cJSON_AddNumberToObject(result, "bytes", (double)len);
+    return result;
+}
+
+// ---- display.set_brightness ----
+//
+// The AMOLED panel's hardware brightness (DSI Write Display Brightness,
+// 0x51) via board_app, 0-100. Persisted in NVS namespace "museapp"
+// (the app's own namespace) so it survives a reboot, and applied at
+// startup from MuseLink::init. Called without brightness, it reports
+// the current value.
+
+constexpr const char *kBrightnessNvsNs = "museapp";
+constexpr const char *kBrightnessNvsKey = "brightness";
+
+bool brightness_load_saved(int *out)
+{
+    nvs_handle_t nvs;
+    if (nvs_open(kBrightnessNvsNs, NVS_READONLY, &nvs) != ESP_OK) {
+        return false;
+    }
+    int32_t value = 0;
+    bool ok = nvs_get_i32(nvs, kBrightnessNvsKey, &value) == ESP_OK && value >= 0 && value <= 100;
+    nvs_close(nvs);
+    if (ok) {
+        *out = (int)value;
+    }
+    return ok;
+}
+
+void brightness_apply_saved()
+{
+    int saved = 0;
+    if (brightness_load_saved(&saved)) {
+        if (board_display_brightness_set(saved) == ESP_OK) {
+            ESP_LOGI(TAG, "brightness restored to %d%%", saved);
+        }
+    }
+}
+
+cJSON *display_set_brightness_command(cJSON *params)
+{
+    cJSON *brightness = cJSON_GetObjectItem(params, "brightness");
+    if (brightness) {
+        if (!cJSON_IsNumber(brightness) || brightness->valueint < 0 || brightness->valueint > 100) {
+            return command_error("invalid_params", "brightness must be 0-100");
+        }
+        if (board_display_brightness_set(brightness->valueint) != ESP_OK) {
+            return command_error("no_display", "the display is not available");
+        }
+        nvs_handle_t nvs;
+        if (nvs_open(kBrightnessNvsNs, NVS_READWRITE, &nvs) == ESP_OK) {
+            if (nvs_set_i32(nvs, kBrightnessNvsKey, brightness->valueint) == ESP_OK) {
+                nvs_commit(nvs);
+            }
+            nvs_close(nvs);
+        }
+    }
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    cJSON_AddNumberToObject(result, "brightness", board_display_brightness_get());
+    return result;
+}
+
+// ---- voice.play_url ----
+//
+// Downloads an MP3 from a URL and plays it through the speaker. The
+// download mirrors file.download's esp_http_client transport (same
+// timeouts, redirect and scheme rules) into a temp file on the SD
+// card; playback decodes it with the vendored minimp3 (the same decoder
+// the TTS path uses), resamples to the device rate with the session's
+// linear resampler, and writes stereo PCM through a dedicated audio
+// client — the same audio service the session uses, so acquiring it
+// preempts a turn's audio cleanly (the session's preempt callback
+// stops its own playback) and releasing it lets the session take audio
+// back. One playback at a time; a second call while playing returns
+// "busy". The temp file is deleted when playback ends, whatever the
+// outcome.
+
+struct VoicePlayCtx {
+    noise_ctrl_session_generation_t session_generation;
+    char request_id[64];
+    char *url = nullptr;   // heap copy of the audio URL
+};
+
+// One playback at a time (same pattern as file.download's s_busy).
+std::atomic<bool> s_voice_play_busy{false};
+// Set when another client takes audio over mid-playback (the play
+// loop exits cleanly instead of writing into a lost client).
+std::atomic<bool> s_voice_play_stop{false};
+audio_client_handle_t s_voice_play_client = nullptr;   // registered lazily
+
+constexpr int kVoicePlayTimeoutMs = 10000;    // per socket operation
+constexpr int kVoicePlayDeadlineMs = 120000;  // whole download
+constexpr int kVoicePlayMaxRedirects = 3;
+constexpr size_t kVoicePlayMaxBytes = 16 * 1024 * 1024;  // 16 MB cap
+constexpr size_t kVoicePlayChunk = 4096;      // read buffer
+constexpr uint32_t kVoicePlayOutRate = 24000;   // device audio rate
+constexpr const char *kVoicePlayTmp = "/sdcard/.play_url.mp3.tmp";
+constexpr size_t kVoicePlayMp3Hold = 1441 + 4;  // largest MP3 frame + next header
+
+void voice_play_done(VoicePlayCtx *ctx, bool ok, const char *code, const char *message,
+                     int ms)
+{
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", ok);
+    if (ok) {
+        cJSON_AddNumberToObject(result, "ms", ms);
+    } else {
+        cJSON *error = cJSON_CreateObject();
+        cJSON_AddStringToObject(error, "code", code);
+        cJSON_AddStringToObject(error, "message", message);
+        cJSON_AddItemToObject(result, "error", error);
+    }
+    noise_ctrl_send_command_result(ctx->session_generation, ctx->request_id, result);
+    free(ctx->url);
+    free(ctx);
+}
+
+void voice_play_preempt(audio_client_handle_t client, void *user_ctx)
+{
+    (void)client;
+    (void)user_ctx;
+    s_voice_play_stop.store(true);
+}
+
+// Downloads the URL into the already-open temp file. Mirrors
+// file_download_open + the file.download read loop (same timeouts,
+// redirect and scheme rules); returns false with code / message set.
+bool voice_play_download(VoicePlayCtx *ctx, FILE *out, size_t *bytes_out, const char **code,
+                         const char **message, char *msg, size_t msg_len,
+                         int64_t deadline_us)
+{
+    bool https = strncasecmp(ctx->url, "https://", 8) == 0;
+    esp_http_client_config_t cfg = {};
+    cfg.url = ctx->url;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.timeout_ms = kVoicePlayTimeoutMs;
+    cfg.buffer_size = 4096;
+    cfg.buffer_size_tx = 512;
+    cfg.disable_auto_redirect = true;
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        *code = "out_of_memory";
+        *message = "failed to allocate the HTTP client";
+        return false;
+    }
+    bool ok = false;
+    for (int i = 0;; i++) {
+        esp_err_t err = esp_http_client_open(client, 0);
+        if (err != ESP_OK) {
+            snprintf(msg, msg_len, "could not connect: %s", esp_err_to_name(err));
+            *code = "download_failed";
+            *message = msg;
+            break;
+        }
+        esp_http_client_fetch_headers(client);
+        int status = esp_http_client_get_status_code(client);
+        bool redirect = status == 301 || status == 302 || status == 303 || status == 307 ||
+                        status == 308;
+        if (!redirect || i == kVoicePlayMaxRedirects) {
+            if (status != 200) {
+                snprintf(msg, msg_len, "server answered HTTP %d", status);
+                *code = "download_failed";
+                *message = msg;
+                esp_http_client_close(client);
+                break;
+            }
+            ok = true;   // HTTP 200: fall through to the read loop below
+            break;
+        }
+        err = esp_http_client_set_redirection(client);
+        esp_http_client_close(client);
+        if (err != ESP_OK) {
+            snprintf(msg, msg_len, "redirect failed: %s", esp_err_to_name(err));
+            *code = "download_failed";
+            *message = msg;
+            break;
+        }
+        char cur[16] = {};
+        if (esp_http_client_get_url(client, cur, sizeof(cur)) != ESP_OK ||
+            (https ? strncasecmp(cur, "https://", 8) != 0
+                   : strncasecmp(cur, "http://", 7) != 0)) {
+            *code = "download_failed";
+            *message = "redirect changed scheme";
+            break;
+        }
+    }
+    if (!ok) {
+        esp_http_client_cleanup(client);
+        return false;
+    }
+    uint8_t *buf = static_cast<uint8_t *>(
+        heap_caps_malloc(kVoicePlayChunk, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (!buf) {
+        *code = "out_of_memory";
+        *message = "failed to allocate the read buffer";
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return false;
+    }
+    size_t bytes = 0;
+    ok = true;
+    while (ok) {
+        if (esp_timer_get_time() > deadline_us) {
+            *code = "download_failed";
+            *message = "download timed out";
+            ok = false;
+            break;
+        }
+        int n = esp_http_client_read(client, (char *)buf, (int)kVoicePlayChunk);
+        if (n < 0) {
+            *code = "download_failed";
+            *message = "network error while reading";
+            ok = false;
+            break;
+        }
+        if (n == 0) {
+            break;   // EOF
+        }
+        bytes += (size_t)n;
+        if (bytes > kVoicePlayMaxBytes) {
+            *code = "download_failed";
+            *message = "file is too large";
+            ok = false;
+            break;
+        }
+        if (fwrite(buf, 1, (size_t)n, out) != (size_t)n) {
+            *code = "io_error";
+            *message = "failed writing to the SD card";
+            ok = false;
+            break;
+        }
+    }
+    heap_caps_free(buf);
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    if (ok) {
+        *bytes_out = bytes;
+    }
+    return ok;
+}
+
+// Decodes the MP3 temp file and plays it through the (already acquired)
+// audio client. Returns false with code / message set when nothing
+// could be played, or when playback was preempted / timed out.
+bool voice_play_decode(FILE *f, audio_client_handle_t client, const char **code,
+                       const char **message, int64_t deadline_us, uint64_t *frames_out)
+{
+    // Sliding MP3 window (the session's decode() pattern): minimp3 only
+    // takes a frame once it can see the next one's header, so until EOF
+    // the last kVoicePlayMp3Hold bytes are held back for more to arrive.
+    constexpr size_t kMp3Buf = 16384;
+    uint8_t *mp3 = static_cast<uint8_t *>(heap_caps_malloc(kMp3Buf, MALLOC_CAP_SPIRAM));
+    int16_t *pcm = static_cast<int16_t *>(heap_caps_malloc(
+        MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    int16_t *mono = static_cast<int16_t *>(heap_caps_malloc(
+        (MINIMP3_MAX_SAMPLES_PER_FRAME / 2) * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    int16_t *resampled = static_cast<int16_t *>(heap_caps_malloc(
+        4096 * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    int16_t *stereo = static_cast<int16_t *>(heap_caps_malloc(
+        8192 * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (!mp3 || !pcm || !mono || !resampled || !stereo) {
+        heap_caps_free(mp3);
+        heap_caps_free(pcm);
+        heap_caps_free(mono);
+        heap_caps_free(resampled);
+        heap_caps_free(stereo);
+        *code = "out_of_memory";
+        *message = "failed to allocate the decode buffers";
+        return false;
+    }
+    mp3dec_t dec;
+    mp3dec_init(&dec);
+    muse_vc_resampler_t resamp{};
+    int resamp_rate = 0;
+    size_t mp3_len = 0;
+    bool eof = false;
+    bool ok = true;
+    bool played_any = false;
+    uint64_t frames = 0;
+    while (ok && !s_voice_play_stop.load()) {
+        if (!eof && mp3_len < kMp3Buf) {
+            size_t n = fread(mp3 + mp3_len, 1, kMp3Buf - mp3_len, f);
+            if (n == 0) {
+                eof = true;
+            } else {
+                mp3_len += n;
+            }
+        }
+        size_t hold = eof ? 0 : kVoicePlayMp3Hold;
+        size_t off = 0;
+        bool decoded_any = false;
+        while (mp3_len - off > hold) {
+            mp3dec_frame_info_t info;
+            int samples = mp3dec_decode_frame(&dec, mp3 + off, (int)(mp3_len - off), pcm, &info);
+            if (!info.frame_bytes) {
+                break;
+            }
+            off += info.frame_bytes;
+            if (!samples) {
+                continue;
+            }
+            decoded_any = true;
+            if (info.channels == 2) {
+                for (int k = 0; k < samples; k++) {
+                    mono[k] = (int16_t)((pcm[2 * k] + pcm[2 * k + 1]) / 2);
+                }
+            } else {
+                memcpy(mono, pcm, (size_t)samples * sizeof(int16_t));
+            }
+            if (resamp_rate != info.hz) {
+                muse_vc_resampler_init(&resamp, info.hz, (int)kVoicePlayOutRate);
+                resamp_rate = info.hz;
+            }
+            size_t n_out = muse_vc_resample(&resamp, mono, (size_t)samples, resampled);
+            for (size_t k = 0; k < n_out; k++) {
+                stereo[2 * k] = resampled[k];
+                stereo[2 * k + 1] = resampled[k];
+            }
+            if (audio_client_write(client, stereo, n_out * 2 * sizeof(int16_t)) != ESP_OK) {
+                *code = "playback_failed";
+                *message = "audio output was taken over";
+                ok = false;
+                break;
+            }
+            frames += n_out;
+            played_any = true;
+            if (esp_timer_get_time() > deadline_us) {
+                *code = "playback_failed";
+                *message = "playback timed out";
+                ok = false;
+                break;
+            }
+        }
+        if (off) {
+            memmove(mp3, mp3 + off, mp3_len - off);
+            mp3_len -= off;
+        }
+        if (eof && mp3_len == 0) {
+            break;   // whole file decoded
+        }
+        if (!decoded_any && eof) {
+            break;   // trailing junk
+        }
+        if (!decoded_any && !eof && mp3_len >= kMp3Buf) {
+            // Buffer full but no frame decoded (corrupt data): drop a
+            // byte to make progress instead of spinning.
+            memmove(mp3, mp3 + 1, mp3_len - 1);
+            mp3_len--;
+        }
+    }
+    heap_caps_free(mp3);
+    heap_caps_free(pcm);
+    heap_caps_free(mono);
+    heap_caps_free(resampled);
+    heap_caps_free(stereo);
+    if (s_voice_play_stop.load()) {
+        *code = "playback_failed";
+        *message = "audio output was taken over";
+        return false;
+    }
+    if (ok && !played_any) {
+        *code = "not_audio";
+        *message = "no MP3 audio could be decoded from the URL";
+        return false;
+    }
+    *frames_out = frames;
+    return ok;
+}
+
+void voice_play_task(void *arg)
+{
+    VoicePlayCtx *ctx = static_cast<VoicePlayCtx *>(arg);
+    const int64_t start_us = esp_timer_get_time();
+    const int64_t deadline_us = start_us + (int64_t)kVoicePlayDeadlineMs * 1000;
+    const char *code = "playback_failed";
+    const char *message = "playback failed";
+    char msg[96] = {};
+    bool ok = false;
+    uint64_t frames = 0;
+
+    FILE *out = fopen(kVoicePlayTmp, "wb");
+    if (!out) {
+        code = "io_error";
+        message = "cannot write to the SD card";
+    } else {
+        size_t bytes = 0;
+        if (voice_play_download(ctx, out, &bytes, &code, &message, msg, sizeof(msg),
+                                deadline_us)) {
+            if (fclose(out) != 0) {
+                code = "io_error";
+                message = "failed writing to the SD card";
+                out = nullptr;
+            } else {
+                out = nullptr;
+                // Take audio over (preempts a turn's audio cleanly) and play.
+                if (!s_voice_play_client) {
+                    const audio_client_config_t cfg = {
+                        .name = "LinkPlay",
+                        .on_preempt = voice_play_preempt,
+                        .user_ctx = nullptr,
+                    };
+                    if (audio_client_register(&cfg, &s_voice_play_client) != ESP_OK) {
+                        s_voice_play_client = nullptr;
+                    }
+                }
+                if (!s_voice_play_client) {
+                    code = "playback_failed";
+                    message = "audio client unavailable";
+                } else if (audio_client_acquire(s_voice_play_client) != ESP_OK) {
+                    code = "playback_failed";
+                    message = "could not take audio over";
+                } else if (audio_client_set_format(s_voice_play_client, kVoicePlayOutRate, 16,
+                                                   2) != ESP_OK) {
+                    code = "playback_failed";
+                    message = "could not set the audio format";
+                    audio_client_release(s_voice_play_client);
+                } else {
+                    FILE *f = fopen(kVoicePlayTmp, "rb");
+                    if (!f) {
+                        code = "io_error";
+                        message = "cannot read the downloaded audio";
+                        audio_client_release(s_voice_play_client);
+                    } else {
+                        ok = voice_play_decode(f, s_voice_play_client, &code, &message,
+                                               deadline_us, &frames);
+                        fclose(f);
+                        audio_client_release(s_voice_play_client);
+                    }
+                }
+            }
+        }
+        if (out) {
+            fclose(out);
+        }
+        remove(kVoicePlayTmp);   // the temp file never outlives the playback
+    }
+
+    const int ms = (int)((esp_timer_get_time() - start_us) / 1000);
+    ESP_LOGI(TAG, "voice.play_url %s: %s in %d ms", ok ? "done" : "failed",
+             ok ? ctx->url : message, ms);
+    (void)frames;
+    voice_play_done(ctx, ok, code, message, ok ? (int)(frames * 1000 / kVoicePlayOutRate) : 0);
+    s_voice_play_busy.store(false);
+    vTaskDelete(nullptr);
+}
+
+// Starts a voice.play_url on its own task. Returns false with code /
+// message set when it cannot start (busy, or out of memory). The url
+// is already validated by the caller.
+bool voice_play_start(const char *url, noise_ctrl_session_generation_t session_generation,
+                      const char *request_id, const char **code, const char **message)
+{
+    bool expected = false;
+    if (!s_voice_play_busy.compare_exchange_strong(expected, true)) {
+        *code = "busy";
+        *message = "another audio file is still playing";
+        return false;
+    }
+    s_voice_play_stop.store(false);
+    bool https = strncasecmp(url, "https://", 8) == 0;
+    size_t stack = https ? 8192 : 6144;   // TLS handshake runs on the task stack
+    size_t need = stack + (https ? 8 * 1024 : 6 * 1024) + 4 * 1024;
+    size_t block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < need || block < stack) {
+        s_voice_play_busy.store(false);
+        *code = "out_of_memory";
+        *message = https ? "not enough free memory for an HTTPS download; try http://"
+                         : "not enough free memory for a download";
+        return false;
+    }
+    VoicePlayCtx *ctx = static_cast<VoicePlayCtx *>(calloc(1, sizeof(*ctx)));
+    if (!ctx) {
+        s_voice_play_busy.store(false);
+        *code = "out_of_memory";
+        *message = "failed to allocate";
+        return false;
+    }
+    ctx->url = strdup(url);
+    if (!ctx->url) {
+        free(ctx);
+        s_voice_play_busy.store(false);
+        *code = "out_of_memory";
+        *message = "failed to allocate";
+        return false;
+    }
+    ctx->session_generation = session_generation;
+    strncpy(ctx->request_id, request_id, sizeof(ctx->request_id) - 1);
+    if (xTaskCreate(voice_play_task, "voice_play", stack, ctx, 4, nullptr) != pdPASS) {
+        free(ctx->url);
+        free(ctx);
+        s_voice_play_busy.store(false);
+        *code = "out_of_memory";
+        *message = "failed to start the playback task";
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 MuseLink *MuseLink::_instance = nullptr;
@@ -474,6 +1261,9 @@ bool MuseLink::init()
         statusCallback
     );
     noise_ctrl_set_command_cb(commandCallback);
+    // The display is up by the time Link starts (the app is visible):
+    // restore a persisted brightness so a reboot keeps the last level.
+    brightness_apply_saved();
     _inited.store(true);
     return true;
 }
@@ -638,11 +1428,48 @@ cJSON *MuseLink::commandCallback(
     if (strcmp(command, "wakeword.disable") == 0) {
         return wakeword_disable_command();
     }
+    if (strcmp(command, "display.show_text") == 0) {
+        return display_show_text_command(params);
+    }
+    if (strcmp(command, "sensors.read") == 0) {
+        return sensors_read_command();
+    }
+    if (strcmp(command, "file.read") == 0) {
+        return file_read_command(params);
+    }
+    if (strcmp(command, "file.write") == 0) {
+        return file_write_command(params);
+    }
+    if (strcmp(command, "display.set_brightness") == 0) {
+        return display_set_brightness_command(params);
+    }
+    if (strcmp(command, "voice.play_url") == 0) {
+        // Runs on the noise_ctrl task: validate inline, download and
+        // play on its own task and answer later via voice_play_done
+        // ({"_async":true}).
+        cJSON *url = cJSON_GetObjectItem(params, "url");
+        if (!cJSON_IsString(url) || !url->valuestring || !url->valuestring[0]) {
+            return command_error("missing_param", "url is required");
+        }
+        if (strncasecmp(url->valuestring, "http://", 7) != 0 &&
+            strncasecmp(url->valuestring, "https://", 8) != 0) {
+            return command_error("invalid_params", "url must be http:// or https://");
+        }
+        const char *code = nullptr;
+        const char *message = nullptr;
+        if (!voice_play_start(url->valuestring, session_generation, request_id, &code,
+                              &message)) {
+            return command_error(code, message);
+        }
+        cJSON *async = cJSON_CreateObject();
+        cJSON_AddBoolToObject(async, "_async", true);
+        return async;
+    }
 
     // Not implemented via Link: device.list_vms / set_vm / reset_vm /
     // unpair are handled locally by the settings page; device.discover,
-    // sensors.read, camera.capture, ble.*, app.* and bug.report have no
-    // hardware behind them on this board.
+    // camera.capture, ble.*, app.* and bug.report have no hardware
+    // behind them on this board.
     char msg[128];
     snprintf(msg, sizeof(msg), "unsupported command: %s", command);
     return command_error("unsupported", msg);

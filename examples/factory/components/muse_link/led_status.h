@@ -64,6 +64,15 @@ void led_status_draw_done(void);
 // Clear the image and bring back the animation and title.
 void led_status_show_animation(void);
 
+// Factory addition (not in the SDK): show text on the display as a
+// full-screen overlay over the avatar, like the image overlay but
+// rendered by LVGL. duration_ms > 0 dismisses it automatically after
+// that time; 0 shows it until a tap or led_status_show_animation()
+// dismisses it. Returns false without a display.
+bool led_status_show_text(const char *text, uint32_t duration_ms);
+// Factory addition: hide the text overlay, bringing the avatar back.
+void led_status_hide_text(void);
+
 // What the voice chat is doing, shown on the LED ring in place of the
 // connection status until it is back to idle. An error flashes red three
 // times and then returns to idle by itself.

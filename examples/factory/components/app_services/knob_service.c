@@ -56,6 +56,12 @@ static portMUX_TYPE s_pin_lock = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE s_listeners_lock = portMUX_INITIALIZER_UNLOCKED;
 static knob_listener_t s_listeners[KNOB_MAX_LISTENERS];
 static int s_listener_count;
+/* Cumulative detents since boot, and the direction of the last turn
+ * (+1 clockwise, -1 counter-clockwise, 0 none yet). Only the knob task
+ * writes them (single writer); a 32-bit aligned read is atomic on this
+ * core, so sensors.read can snapshot them without a lock. */
+static int s_position = 0;
+static int s_last_dir = 0;
 
 /* Every edge only restarts the settle time; the knob task decides once the level holds */
 static void IRAM_ATTR knob_isr(void *arg)
@@ -149,6 +155,8 @@ static void knob_task(void *arg)
         if (steps != 0) {
             // Clicks for every detent, whoever listens, before waiting for the UI
             haptic_knob_tick();
+            s_position += steps;
+            s_last_dir = steps > 0 ? 1 : -1;
             deliver(steps);
         }
     }
@@ -212,4 +220,14 @@ void knob_service_detach(knob_step_cb_t cb, void *user_ctx)
         }
     }
     taskEXIT_CRITICAL(&s_listeners_lock);
+}
+
+int knob_service_position(void)
+{
+    return s_position;
+}
+
+int knob_service_last_direction(void)
+{
+    return s_last_dir;
 }

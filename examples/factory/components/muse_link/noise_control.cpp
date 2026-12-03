@@ -1607,8 +1607,95 @@ static char *build_register_json(void) {
                          : "Clear the image and bring back the animation and "
                            "the agent's name.",
                     nullptr, nullptr);
+        cJSON *text_required = cJSON_CreateObject();
+        cJSON_AddItemToObject(text_required, "text",
+                              string_param("Text to show on the screen."));
+        cJSON *text_optional = cJSON_CreateObject();
+        cJSON *duration_param = cJSON_CreateObject();
+        cJSON_AddStringToObject(duration_param, "type", "integer");
+        cJSON_AddStringToObject(duration_param, "description",
+                                "How long to show the text, in milliseconds; "
+                                "0 (the default) shows it until a tap or "
+                                "display.show_animation dismisses it.");
+        cJSON_AddItemToObject(text_optional, "duration_ms", duration_param);
+        add_command(commands, "display.show_text",
+                    "Show text on the screen, large and readable, centred "
+                    "and wrapped. Hides the avatar until a tap, "
+                    "display.show_animation, or the duration runs out.",
+                    text_required, text_optional);
+        cJSON_AddNumberToObject(
+            cJSON_GetObjectItem(commands, "display.show_text"), "timeout_ms", 10000);
+        cJSON *brightness_optional = cJSON_CreateObject();
+        cJSON *brightness_param = cJSON_CreateObject();
+        cJSON_AddStringToObject(brightness_param, "type", "integer");
+        cJSON_AddStringToObject(brightness_param, "description",
+                                "Display brightness, 0 (dimmest) to 100 "
+                                "(full); kept across restarts.");
+        cJSON_AddItemToObject(brightness_optional, "brightness", brightness_param);
+        add_command(commands, "display.set_brightness",
+                    "Set the display brightness. Without brightness, "
+                    "reports the current one.",
+                    nullptr, brightness_optional);
+        cJSON_AddNumberToObject(
+            cJSON_GetObjectItem(commands, "display.set_brightness"), "timeout_ms", 10000);
     }
 #endif
+
+    // OTA avatar clips: downloads a file from a URL to the SD card.
+    // The board fetches it itself; the name is the only caller-controlled
+    // part and it is saved as /sdcard/avatar/<name>.avi.
+    cJSON *dl_required = cJSON_CreateObject();
+    cJSON_AddItemToObject(dl_required, "url",
+                          string_param("http:// or https:// URL of the file."));
+    cJSON_AddItemToObject(dl_required, "name",
+                          string_param("File name, 1-32 chars of A-Za-z0-9_; "
+                                       "saved as /sdcard/avatar/<name>.avi."));
+    add_command(commands, "file.download",
+                "Download a file from a URL to the SD card avatar folder. "
+                "One download at a time; a second call while one is running "
+                "is rejected. The file is written to a temp file and renamed "
+                "over /sdcard/avatar/<name>.avi only on success, so a failed "
+                "download leaves the existing clip untouched. Replies when "
+                "the download finishes.",
+                dl_required, nullptr);
+    cJSON_AddNumberToObject(
+        cJSON_GetObjectItem(commands, "file.download"), "timeout_ms", 150000);
+
+    // SD card text files (configs, logs). Text only, 64 KB cap.
+    cJSON *read_required = cJSON_CreateObject();
+    cJSON_AddItemToObject(read_required, "path",
+                          string_param("Path of the file on the SD card, "
+                                       "under /sdcard/, e.g. "
+                                       "/sdcard/macropad/config.json."));
+    add_command(commands, "file.read",
+                "Read a text file from the SD card. Files larger than 64 KB "
+                "or that are not valid UTF-8 text are rejected, not "
+                "truncated. For configs, logs and small text files, not "
+                "for .avi clips.",
+                read_required, nullptr);
+    cJSON_AddNumberToObject(
+        cJSON_GetObjectItem(commands, "file.read"), "timeout_ms", 30000);
+    cJSON *write_required = cJSON_CreateObject();
+    cJSON_AddItemToObject(write_required, "path",
+                          string_param("Path of the file on the SD card, "
+                                       "under /sdcard/. Parent directories "
+                                       "are created as needed."));
+    cJSON_AddItemToObject(write_required, "content",
+                          string_param("Text to write to the file."));
+    cJSON *write_optional = cJSON_CreateObject();
+    cJSON *append_param = cJSON_CreateObject();
+    cJSON_AddStringToObject(append_param, "type", "boolean");
+    cJSON_AddStringToObject(append_param, "description",
+                            "Append to the file instead of overwriting it; "
+                            "default false.");
+    cJSON_AddItemToObject(write_optional, "append", append_param);
+    add_command(commands, "file.write",
+                "Write text to a file on the SD card, creating parent "
+                "directories as needed. Overwrites unless append is true. "
+                "Content larger than 64 KB is rejected.",
+                write_required, write_optional);
+    cJSON_AddNumberToObject(
+        cJSON_GetObjectItem(commands, "file.write"), "timeout_ms", 30000);
 
 #if CONFIG_MUSE_WASM_APPS
     muse_apps_advertise(commands);   // app.run and app.stop
@@ -1625,6 +1712,17 @@ static char *build_register_json(void) {
                 "Set the speaker volume. Without volume, "
                 "reports the current one.",
                 nullptr, volume_optional);
+    cJSON *play_required = cJSON_CreateObject();
+    cJSON_AddItemToObject(play_required, "url",
+                          string_param("http:// or https:// URL of an MP3 "
+                                       "audio file."));
+    add_command(commands, "voice.play_url",
+                "Download an MP3 from a URL and play it through the "
+                "speaker. One playback at a time; a second call while one "
+                "is playing is rejected. Replies when playback finishes.",
+                play_required, nullptr);
+    cJSON_AddNumberToObject(
+        cJSON_GetObjectItem(commands, "voice.play_url"), "timeout_ms", 150000);
 #endif
 
 #if CONFIG_HOMEHUB_SENSECAP_SENSORS
@@ -1650,6 +1748,18 @@ static char *build_register_json(void) {
                 "in seconds; a sensor with no recent reading is null.",
                 nullptr, nullptr);
 #endif
+
+    // This board's sensors (no air sensor here): the QMI8658 IMU
+    // (accelerometer, gyroscope, temperature) and the rotary knob
+    // (cumulative position since boot, direction of the last turn).
+    // Unconditional: none of the air-sensor blocks above apply to the P4.
+    add_command(commands, "sensors.read",
+                "Read the board's sensors: the accelerometer (x, y, z in g), "
+                "the gyroscope (x, y, z in deg/s), the sensor temperature, "
+                "and the rotary knob (cumulative position in steps since "
+                "boot, direction of the last turn). A sensor with no "
+                "reading is null.",
+                nullptr, nullptr);
 
 #if CONFIG_MUSE_WAKEWORD_ENABLE
     add_command(commands, "wakeword.disable",
