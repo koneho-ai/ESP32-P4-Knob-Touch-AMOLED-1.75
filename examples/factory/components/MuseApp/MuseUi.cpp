@@ -1878,9 +1878,12 @@ void MuseUi::updateShake()
  */
 void MuseUi::updateOrientation()
 {
-    if (!_imu_started) {
-        return;
-    }
+    /* Do NOT gate on _imu_started: that flag is set once in createView
+     * and can get out of sync with the refcounted imu_service lifecycle
+     * (a create/destroy imbalance leaves the IMU task sampling while the
+     * flag is false). imu_service_get() is the ground truth for whether
+     * IMU data is available — sensors.read proves the IMU samples while
+     * this gate was silently dropping every poll. */
     const int64_t now = esp_timer_get_time();
     if (now - _orient_last_poll_us < 200000) {
         return;   /* ~200 ms poll: 5x per second */
@@ -1892,6 +1895,14 @@ void MuseUi::updateOrientation()
     }
     const float ax = s.accel[0];
     const float ay = s.accel[1];
+    /* Throttled diagnostic (1 Hz): proves this runs and shows what the
+     * orientation code sees, so a future "screen does not turn" can be
+     * told apart from "orientation never runs". */
+    if (now - _orient_last_diag_us >= 1000000) {
+        _orient_last_diag_us = now;
+        ESP_LOGI(TAG, "orient: ax %.2f ay %.2f flat=%d", ax, ay,
+                 fmaxf(fabsf(ax), fabsf(ay)) <= 0.7f ? 1 : 0);
+    }
     if (fmaxf(fabsf(ax), fabsf(ay)) <= 0.7f) {
         _orient_pending = -1;   /* flat or free-fall: keep the rotation */
         return;
@@ -1923,6 +1934,9 @@ void MuseUi::updateOrientation()
     }
     _orient_pending = -1;
     lv_display_set_rotation(disp, (lv_display_rotation_t)(quant / 90));
+    /* Force a full redraw with the new rotation: the DSI panel must
+     * re-render, not just keep showing the old framebuffer. */
+    lv_obj_invalidate(lv_screen_active());
     ESP_LOGI(TAG, "auto-rotate: %d -> %d (ax %.2f ay %.2f)", current, quant, ax, ay);
 }
 
