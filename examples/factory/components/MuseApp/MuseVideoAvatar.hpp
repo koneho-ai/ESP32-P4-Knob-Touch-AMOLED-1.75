@@ -101,7 +101,10 @@ private:
     bool decodeFrame(const uint8_t *data, size_t len);
     /* Copy a decoded kOutPx frame 1:1 into the output buffer (no
      * upscale). The source is at the decoder's stride, the output at
-     * kOutPx. */
+     * kOutPx. Uses the PPA SRM at scale 1.0 when available (the CPU
+     * memcpy of a 434 KB frame costs 20-40 ms, about the whole frame
+     * budget); falls back to the row-by-row CPU copy on any PPA
+     * failure. */
     bool copyFrame(const uint8_t *pixels, uint16_t stride_px, uint16_t rows);
     /* Upscale a decoded kSrcPx frame (at decoder stride) to the kOutPx
      * output buffer with the PPA. Falls back to a software nearest-
@@ -129,6 +132,22 @@ private:
     uint32_t _frame_ms = 41;   /* ~24 fps */
     uint32_t _loops = 0;   /* completed loops of the current clip */
     bool _begun = false;
+
+    /* Per-frame timing stats, logged every kStatFrames frames (one
+     * 5 s loop at 24 fps). Cheap: a few esp_timer_get_time() calls
+     * per frame and one log line per window. */
+    static constexpr uint32_t kStatFrames = 120;
+    int64_t _stat_window_us = 0;
+    uint32_t _stat_frames = 0;
+    uint32_t _stat_hw_dec = 0;    /* frames HW-JPEG-decoded */
+    uint32_t _stat_sw_dec = 0;    /* frames software-decoded (fallback) */
+    uint32_t _stat_copy_ppa = 0;  /* frames copied via PPA */
+    uint32_t _stat_copy_cpu = 0;  /* frames copied via CPU memcpy */
+    uint64_t _stat_read_us = 0;   /* media_reader_read total */
+    uint64_t _stat_dec_us = 0;    /* JPEG decode total */
+    uint64_t _stat_copy_us = 0;   /* copy into _frame_buf total */
+    uint64_t _stat_copy_max_us = 0;
+    void logPerf();
 };
 
 } // namespace esp_brookesia::apps

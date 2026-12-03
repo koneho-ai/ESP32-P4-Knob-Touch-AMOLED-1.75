@@ -200,8 +200,14 @@ bool MuseVideoAvatar::tick()
     if (now - _next_frame_us > 2 * frame_us) {
         _next_frame_us = now;   /* fell behind: drop and resync */
     }
+    if (_stat_frames == 0) {
+        _stat_window_us = now;   /* start of a new stats window */
+    }
     esp_extractor_frame_info_t frame = {};
-    if (media_reader_read(_reader, &frame) != ESP_OK) {
+    int64_t t0 = esp_timer_get_time();
+    esp_err_t r = media_reader_read(_reader, &frame);
+    _stat_read_us += (uint64_t)(esp_timer_get_time() - t0);
+    if (r != ESP_OK) {
         /* End of clip: reopen the same clip so it loops seamlessly. */
         char clip[sizeof(_clip)];
         snprintf(clip, sizeof(clip), "%s", _clip);
@@ -209,13 +215,20 @@ bool MuseVideoAvatar::tick()
             return false;
         }
         _loops++;   /* one full loop of the clip completed */
+        t0 = esp_timer_get_time();
         if (media_reader_read(_reader, &frame) != ESP_OK) {
             return false;
         }
+        _stat_read_us += (uint64_t)(esp_timer_get_time() - t0);
     }
     const bool ok = decodeFrame(frame.frame_buffer, frame.frame_size);
     media_reader_release(_reader, &frame);
     _next_frame_us += frame_us;
+    if (ok) {
+        if (++_stat_frames >= kStatFrames) {
+            logPerf();
+        }
+    }
     return ok;
 }
 
@@ -224,8 +237,9 @@ bool MuseVideoAvatar::tick()
  * the MCU-aligned stride (240 px for a 232 px frame, 480 px for a 466 px
  * frame); copying that buffer flat into a tightly-packed image shears
  * every row (the spike's Mode B corruption). Copy row by row from the
- * decoder's stride instead. A 466x466 frame is copied 1:1 (no upscale);
- * a 232x232 frame is upscaled to 466x466 with the PPA.
+ * decoder's stride instead. A 466x466 frame is copied 1:1 with the PPA
+ * SRM at scale 1.0 (CPU memcpy fallback); a 232x232 frame is upscaled
+ * to 466x466 with the PPA.
  */
 bool MuseVideoAvatar::decodeFrame(const uint8_t *data, size_t len)
 {
@@ -260,13 +274,19 @@ bool MuseVideoAvatar::decodeFrame(const uint8_t *data, size_t len)
                 .conv_std = JPEG_YUV_RGB_CONV_STD_BT601,
             };
             uint32_t out_size = 0;
-            if (_hw_buf &&
-                jpeg_decoder_process(_hw_jpeg, &config, data, len, _hw_buf, _hw_buf_size, &out_size) == ESP_OK) {
+            const int64_t t0 = esp_timer_get_time();
+            const esp_err_t pr =
+                _hw_buf ? jpeg_decoder_process(_hw_jpeg, &config, data, len, _hw_buf,
+                                               _hw_buf_size, &out_size)
+                        : ESP_FAIL;
+            _stat_dec_us += (uint64_t)(esp_timer_get_time() - t0);
+            if (pr == ESP_OK) {
                 pixels = _hw_buf;
                 stride_px = (uint16_t)out_w;
                 rows_px = (uint16_t)out_h;
                 w = info.width;
                 h = info.height;
+                _stat_hw_dec++;
             }
         }
     }
@@ -288,12 +308,16 @@ bool MuseVideoAvatar::decodeFrame(const uint8_t *data, size_t len)
                 }
                 if (_sw_buf) {
                     io.outbuf = _sw_buf;
-                    if (jpeg_dec_process(_sw_jpeg, &io) == JPEG_ERR_OK) {
+                    const int64_t t0 = esp_timer_get_time();
+                    const jpeg_error_t pr = jpeg_dec_process(_sw_jpeg, &io);
+                    _stat_dec_us += (uint64_t)(esp_timer_get_time() - t0);
+                    if (pr == JPEG_ERR_OK) {
                         pixels = _sw_buf;
                         stride_px = info.width;   /* software output is tightly packed */
                         rows_px = info.height;
                         w = info.width;
                         h = info.height;
+                        _stat_sw_dec++;
                     }
                 }
             }
@@ -316,19 +340,68 @@ bool MuseVideoAvatar::decodeFrame(const uint8_t *data, size_t len)
  * Copy a decoded kOutPx frame 1:1 into _frame_buf, row by row from the
  * decoder's stride (480 px for HW, 466 px tightly packed for software)
  * to the frame buffer's 466 px stride. No scaling, so a 466x466 clip
- * stays pixel-sharp.
+ * stays pixel-sharp. The copy goes through the PPA SRM at scale 1.0
+ * (verified against the IDF driver: scale 1.0 is in range, the 466x466
+ * block fits the 466x466 output picture, RGB565 has no even-size
+ * constraint); on any PPA failure it falls back to the CPU memcpy so
+ * the frame is always correct.
  */
 bool MuseVideoAvatar::copyFrame(const uint8_t *pixels, uint16_t stride_px, uint16_t rows)
 {
     if (!_frame_buf || !pixels || rows < kOutPx) {
         return false;
     }
+    if (_ppa) {
+        ppa_srm_oper_config_t cfg = {};
+        cfg.in.buffer = pixels;
+        cfg.in.pic_w = stride_px;
+        cfg.in.pic_h = rows;
+        cfg.in.block_w = kOutPx;
+        cfg.in.block_h = kOutPx;
+        cfg.in.block_offset_x = 0;
+        cfg.in.block_offset_y = 0;
+        cfg.in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+        cfg.out.buffer = _frame_buf;
+        cfg.out.buffer_size = ALIGN_UP((size_t)kOutPx * kOutPx * 2, _cache_line);
+        cfg.out.pic_w = kOutPx;
+        cfg.out.pic_h = kOutPx;
+        cfg.out.block_offset_x = 0;
+        cfg.out.block_offset_y = 0;
+        cfg.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+        cfg.rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
+        cfg.scale_x = 1.0f;
+        cfg.scale_y = 1.0f;
+        cfg.mirror_x = 0;
+        cfg.mirror_y = 0;
+        cfg.rgb_swap = 0;
+        cfg.byte_swap = 0;
+        cfg.mode = PPA_TRANS_MODE_BLOCKING;
+        const int64_t t0 = esp_timer_get_time();
+        const esp_err_t pr = ppa_do_scale_rotate_mirror(_ppa, &cfg);
+        const uint64_t dt = (uint64_t)(esp_timer_get_time() - t0);
+        _stat_copy_us += dt;
+        if (dt > _stat_copy_max_us) {
+            _stat_copy_max_us = dt;
+        }
+        if (pr == ESP_OK) {
+            _stat_copy_ppa++;
+            return true;
+        }
+        ESP_LOGW(MVAV_TAG, "PPA 1:1 copy failed; CPU fallback");
+    }
+    const int64_t t0 = esp_timer_get_time();
     const uint16_t *src = reinterpret_cast<const uint16_t *>(pixels);
     uint16_t *dst = reinterpret_cast<uint16_t *>(_frame_buf);
     for (int y = 0; y < kOutPx; y++) {
         memcpy(dst + (size_t)y * kOutPx, src + (size_t)y * stride_px,
                (size_t)kOutPx * sizeof(uint16_t));
     }
+    const uint64_t dt = (uint64_t)(esp_timer_get_time() - t0);
+    _stat_copy_us += dt;
+    if (dt > _stat_copy_max_us) {
+        _stat_copy_max_us = dt;
+    }
+    _stat_copy_cpu++;
     return true;
 }
 
@@ -369,12 +442,30 @@ bool MuseVideoAvatar::upscaleFrame(const uint8_t *pixels, uint16_t stride_px, ui
         cfg.rgb_swap = 0;
         cfg.byte_swap = 0;
         cfg.mode = PPA_TRANS_MODE_BLOCKING;
-        if (ppa_do_scale_rotate_mirror(_ppa, &cfg) == ESP_OK) {
+        const int64_t t0 = esp_timer_get_time();
+        const esp_err_t pr = ppa_do_scale_rotate_mirror(_ppa, &cfg);
+        const uint64_t dt = (uint64_t)(esp_timer_get_time() - t0);
+        _stat_copy_us += dt;
+        if (dt > _stat_copy_max_us) {
+            _stat_copy_max_us = dt;
+        }
+        if (pr == ESP_OK) {
+            _stat_copy_ppa++;
             return true;
         }
         ESP_LOGW(MVAV_TAG, "PPA upscale failed; software fallback");
     }
-    return upscaleSoftware(pixels, stride_px, w, h);
+    const int64_t t0 = esp_timer_get_time();
+    const bool ok = upscaleSoftware(pixels, stride_px, w, h);
+    const uint64_t dt = (uint64_t)(esp_timer_get_time() - t0);
+    _stat_copy_us += dt;
+    if (dt > _stat_copy_max_us) {
+        _stat_copy_max_us = dt;
+    }
+    if (ok) {
+        _stat_copy_cpu++;
+    }
+    return ok;
 }
 
 bool MuseVideoAvatar::upscaleSoftware(const uint8_t *pixels, uint16_t stride_px, uint16_t w,
@@ -394,6 +485,30 @@ bool MuseVideoAvatar::upscaleSoftware(const uint8_t *pixels, uint16_t stride_px,
         }
     }
     return true;
+}
+
+void MuseVideoAvatar::logPerf()
+{
+    const int64_t now = esp_timer_get_time();
+    const int64_t win_us = now - _stat_window_us;
+    const uint32_t n = _stat_frames ? _stat_frames : 1;
+    const float eff_fps = win_us > 0 ? (float)n * 1000000.0f / (float)win_us : 0;
+    ESP_LOGI(MVAV_TAG,
+             "perf %s: %u frames %.1f fps | read avg %llu us | dec avg %llu us "
+             "(hw %u/sw %u) | copy avg %llu us max %llu us (ppa %u/cpu %u)",
+             _clip, n, eff_fps, (unsigned long long)(_stat_read_us / n),
+             (unsigned long long)(_stat_dec_us / n), _stat_hw_dec, _stat_sw_dec,
+             (unsigned long long)(_stat_copy_us / n), (unsigned long long)_stat_copy_max_us,
+             _stat_copy_ppa, _stat_copy_cpu);
+    _stat_frames = 0;
+    _stat_hw_dec = 0;
+    _stat_sw_dec = 0;
+    _stat_copy_ppa = 0;
+    _stat_copy_cpu = 0;
+    _stat_read_us = 0;
+    _stat_dec_us = 0;
+    _stat_copy_us = 0;
+    _stat_copy_max_us = 0;
 }
 
 } // namespace esp_brookesia::apps
