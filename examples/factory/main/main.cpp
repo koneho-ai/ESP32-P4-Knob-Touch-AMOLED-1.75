@@ -181,9 +181,11 @@ extern "C" void app_main(void)
         ESP_UTILS_CHECK_FALSE_EXIT(phone->installAppFromRegistry(inited_apps), "Install app registry failed");
 
         /* Muse first, MacroPad second: the two apps the user opens most. */
+        int muse_app_id = -1;
 #if CONFIG_MUSE_APP_ENABLED
         auto muse_app = esp_brookesia::apps::MuseApp::requestInstance();
-        ESP_UTILS_CHECK_FALSE_EXIT(phone->installApp(muse_app), "Start Muse failed");
+        muse_app_id = phone->installApp(muse_app);
+        ESP_UTILS_CHECK_FALSE_EXIT(muse_app_id > 0, "Install Muse failed");
 #endif
 #if CONFIG_MACROPAD_APP_ENABLED
         auto macropad_app = esp_brookesia::apps::MacroPadApp::requestInstance();
@@ -217,6 +219,22 @@ extern "C" void app_main(void)
         ESP_ERROR_CHECK(knob_service_attach(launcher_knob_cb, phone));
 
         board_display_backlight_on();
+
+        /* Open the Muse app on boot, exactly as if the user had tapped its
+         * launcher icon (same START app event the icon sends). The Link session
+         * only runs while Muse is in front, so this is what brings the board
+         * online without anyone touching it. The launcher stays reachable
+         * (home/recents) and MacroPad still opens from it. */
+#if CONFIG_MUSE_APP_ENABLED
+        {
+            esp_brookesia::systems::base::Context::AppEventData app_event_data = {
+                .id = muse_app_id,
+                .type = esp_brookesia::systems::base::Context::AppEventType::START,
+                .data = nullptr,
+            };
+            ESP_UTILS_CHECK_FALSE_EXIT(phone->sendAppEvent(&app_event_data), "Autostart Muse failed");
+        }
+#endif
 
         /* Create a timer to update the clock */
         lv_timer_create([](lv_timer_t *t) {
