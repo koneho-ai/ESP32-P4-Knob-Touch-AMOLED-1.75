@@ -14,8 +14,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 
+#include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
+#include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "wifi_service.h"
@@ -83,6 +88,296 @@ void draw_url_done(const image_fetch_result_t *r, void *user)
     }
     noise_ctrl_send_command_result(ctx->session_generation, ctx->request_id, result);
     free(ctx);
+}
+
+// ---- file.download (OTA avatar clips) ----
+//
+// Downloads a file over HTTP(S) and stores it as an avatar clip on the
+// SD card (/sdcard/avatar/<name>.avi). The board already downloads
+// images for display.draw_url; this reuses the same esp_http_client
+// transport (same timeouts, redirect and scheme rules as image_fetch)
+// but writes the bytes to a temp file instead of decoding them, then
+// renames it over the clip. The rename is atomic on FATFS, and a clip
+// that is open for playback keeps its old content until it reopens
+// (FATFS_FS_LOCK=0), so a download never corrupts a playing clip.
+//
+// Only the clip name is caller-controlled: it is validated
+// (file_download_name_ok) and the directory and the .avi extension are
+// fixed, so a bad name cannot write outside /sdcard/avatar/. One
+// download runs at a time, on its own task, so the LVGL and audio
+// tasks never block on the network.
+
+struct FileDownloadCtx {
+    noise_ctrl_session_generation_t session_generation;
+    char request_id[64];
+    char *url = nullptr;   // heap copy of the download URL
+    char name[33] = {};    // validated clip name, max 32 chars
+};
+
+// One file download at a time (same pattern as image_fetch's s_busy).
+std::atomic<bool> s_file_download_busy{false};
+
+constexpr int kFileDownloadTimeoutMs = 10000;    // per socket operation
+constexpr int kFileDownloadDeadlineMs = 120000;  // whole download
+constexpr int kFileDownloadMaxRedirects = 3;
+constexpr size_t kFileDownloadMaxBytes = 16 * 1024 * 1024;  // 16 MB cap
+constexpr size_t kFileDownloadChunk = 4096;      // read buffer
+
+void file_download_done(FileDownloadCtx *ctx, bool ok, const char *code, const char *message,
+                        size_t bytes, int ms)
+{
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", ok);
+    if (ok) {
+        cJSON_AddNumberToObject(result, "bytes", (double)bytes);
+        cJSON_AddNumberToObject(result, "ms", ms);
+    } else {
+        cJSON *error = cJSON_CreateObject();
+        cJSON_AddStringToObject(error, "code", code);
+        cJSON_AddStringToObject(error, "message", message);
+        cJSON_AddItemToObject(result, "error", error);
+    }
+    noise_ctrl_send_command_result(ctx->session_generation, ctx->request_id, result);
+    free(ctx->url);
+    free(ctx);
+}
+
+// Clip names are only [A-Za-z0-9_], non-empty, max 32 chars. That rules
+// out slashes, ".." and any other path trick, so the destination is
+// always /sdcard/avatar/<name>.avi.
+bool file_download_name_ok(const char *name)
+{
+    if (!name || name[0] == '\0') {
+        return false;
+    }
+    size_t len = strlen(name);
+    if (len > 32) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        char c = name[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Opens the URL for reading, following up to kFileDownloadMaxRedirects
+// redirects. A redirect must not change the scheme (an HTTPS download
+// must not continue in cleartext). Returns the client on HTTP 200 with
+// headers fetched; on failure returns nullptr and sets *code / *message
+// (the message points at msg, owned by the caller).
+esp_http_client_handle_t file_download_open(FileDownloadCtx *ctx, bool https, const char **code,
+                                            const char **message, char *msg, size_t msg_len)
+{
+    esp_http_client_config_t cfg = {};
+    cfg.url = ctx->url;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.timeout_ms = kFileDownloadTimeoutMs;
+    cfg.buffer_size = 4096;
+    cfg.buffer_size_tx = 512;
+    cfg.disable_auto_redirect = true;
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        *code = "out_of_memory";
+        *message = "failed to allocate the HTTP client";
+        return nullptr;
+    }
+    for (int i = 0;; i++) {
+        esp_err_t err = esp_http_client_open(client, 0);
+        if (err != ESP_OK) {
+            snprintf(msg, msg_len, "could not connect: %s", esp_err_to_name(err));
+            *code = "download_failed";
+            *message = msg;
+            esp_http_client_cleanup(client);
+            return nullptr;
+        }
+        esp_http_client_fetch_headers(client);
+        int status = esp_http_client_get_status_code(client);
+        bool redirect = status == 301 || status == 302 || status == 303 || status == 307 ||
+                        status == 308;
+        if (!redirect || i == kFileDownloadMaxRedirects) {
+            if (status != 200) {
+                snprintf(msg, msg_len, "server answered HTTP %d", status);
+                *code = "download_failed";
+                *message = msg;
+                esp_http_client_close(client);
+                esp_http_client_cleanup(client);
+                return nullptr;
+            }
+            return client;
+        }
+        err = esp_http_client_set_redirection(client);
+        esp_http_client_close(client);
+        if (err != ESP_OK) {
+            snprintf(msg, msg_len, "redirect failed: %s", esp_err_to_name(err));
+            *code = "download_failed";
+            *message = msg;
+            esp_http_client_cleanup(client);
+            return nullptr;
+        }
+        // The redirect target must keep the scheme the fetch was sized for.
+        char cur[16] = {};
+        if (esp_http_client_get_url(client, cur, sizeof(cur)) != ESP_OK ||
+            (https ? strncasecmp(cur, "https://", 8) != 0
+                   : strncasecmp(cur, "http://", 7) != 0)) {
+            *code = "download_failed";
+            *message = "redirect changed scheme";
+            esp_http_client_cleanup(client);
+            return nullptr;
+        }
+    }
+}
+
+void file_download_task(void *arg)
+{
+    FileDownloadCtx *ctx = static_cast<FileDownloadCtx *>(arg);
+    const int64_t start_us = esp_timer_get_time();
+    const int64_t deadline_us = start_us + (int64_t)kFileDownloadDeadlineMs * 1000;
+    size_t bytes = 0;
+    const char *code = "download_failed";
+    const char *message = "download failed";
+    char msg[96] = {};
+    bool ok = false;
+
+    char tmp_path[64];
+    char dest_path[64];
+    snprintf(tmp_path, sizeof(tmp_path), "/sdcard/avatar/.%s.avi.tmp", ctx->name);
+    snprintf(dest_path, sizeof(dest_path), "/sdcard/avatar/%s.avi", ctx->name);
+
+    FILE *out = fopen(tmp_path, "wb");
+    if (!out) {
+        code = "io_error";
+        message = "cannot write to the SD card";
+    } else {
+        bool https = strncasecmp(ctx->url, "https://", 8) == 0;
+        esp_http_client_handle_t client =
+            file_download_open(ctx, https, &code, &message, msg, sizeof(msg));
+        if (client) {
+            uint8_t *buf = static_cast<uint8_t *>(
+                heap_caps_malloc(kFileDownloadChunk, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+            if (!buf) {
+                code = "out_of_memory";
+                message = "failed to allocate the read buffer";
+            } else {
+                ok = true;
+                while (ok) {
+                    if (esp_timer_get_time() > deadline_us) {
+                        code = "download_failed";
+                        message = "download timed out";
+                        ok = false;
+                        break;
+                    }
+                    int n = esp_http_client_read(client, (char *)buf, (int)kFileDownloadChunk);
+                    if (n < 0) {
+                        code = "download_failed";
+                        message = "network error while reading";
+                        ok = false;
+                        break;
+                    }
+                    if (n == 0) {
+                        break;  // EOF
+                    }
+                    bytes += (size_t)n;
+                    if (bytes > kFileDownloadMaxBytes) {
+                        code = "download_failed";
+                        message = "file is too large";
+                        ok = false;
+                        break;
+                    }
+                    if (fwrite(buf, 1, (size_t)n, out) != (size_t)n) {
+                        code = "io_error";
+                        message = "failed writing to the SD card";
+                        ok = false;
+                        break;
+                    }
+                }
+                heap_caps_free(buf);
+            }
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+        }
+        // Flush and close the temp file before renaming it over the clip.
+        if (fclose(out) != 0 && ok) {
+            code = "io_error";
+            message = "failed writing to the SD card";
+            ok = false;
+        }
+        if (ok && rename(tmp_path, dest_path) != 0) {
+            code = "io_error";
+            message = "could not replace the clip";
+            ok = false;
+        }
+        if (!ok) {
+            remove(tmp_path);  // a failed download never leaves a partial clip
+        }
+    }
+
+    const int ms = (int)((esp_timer_get_time() - start_us) / 1000);
+    ESP_LOGI(TAG, "file.download %s: %s %u bytes in %d ms", ok ? "done" : "failed",
+             ok ? ctx->name : message, (unsigned)bytes, ms);
+    file_download_done(ctx, ok, code, message, bytes, ms);
+    s_file_download_busy.store(false);
+    vTaskDelete(nullptr);
+}
+
+// Starts a file download on its own task. Returns false with code /
+// message set when it cannot start (busy, or out of memory). The url
+// and name are already validated by the caller.
+bool file_download_start(const char *url, const char *name,
+                         noise_ctrl_session_generation_t session_generation,
+                         const char *request_id, const char **code, const char **message)
+{
+    bool expected = false;
+    if (!s_file_download_busy.compare_exchange_strong(expected, true)) {
+        *code = "busy";
+        *message = "another file is still downloading";
+        return false;
+    }
+    bool https = strncasecmp(url, "https://", 8) == 0;
+    size_t stack = https ? 8192 : 6144;  // TLS handshake runs on the task stack
+    // Free internal RAM the download needs before it may start, beyond
+    // its stack: HTTP client and socket buffers, plus the mbedTLS record
+    // buffers for HTTPS (mbedTLS allocates from PSRAM on this board, so
+    // HTTPS only adds a little). Mirrors image_fetch's memory gate.
+    size_t need = stack + (https ? 8 * 1024 : 6 * 1024) + 4 * 1024;
+    size_t block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < need || block < stack) {
+        s_file_download_busy.store(false);
+        *code = "out_of_memory";
+        *message = https ? "not enough free memory for an HTTPS download; try http://"
+                         : "not enough free memory for a download";
+        return false;
+    }
+    FileDownloadCtx *ctx = static_cast<FileDownloadCtx *>(calloc(1, sizeof(*ctx)));
+    if (!ctx) {
+        s_file_download_busy.store(false);
+        *code = "out_of_memory";
+        *message = "failed to allocate";
+        return false;
+    }
+    ctx->url = strdup(url);
+    if (!ctx->url) {
+        free(ctx);
+        s_file_download_busy.store(false);
+        *code = "out_of_memory";
+        *message = "failed to allocate";
+        return false;
+    }
+    ctx->session_generation = session_generation;
+    strncpy(ctx->request_id, request_id, sizeof(ctx->request_id) - 1);
+    snprintf(ctx->name, sizeof(ctx->name), "%s", name);
+    if (xTaskCreate(file_download_task, "file_dl", stack, ctx, 4, nullptr) != pdPASS) {
+        free(ctx->url);
+        free(ctx);
+        s_file_download_busy.store(false);
+        *code = "out_of_memory";
+        *message = "failed to start the download task";
+        return false;
+    }
+    return true;
 }
 
 // ---- voice.configure (SDK main/voice.c voice_configure_command) ----
@@ -308,6 +603,34 @@ cJSON *MuseLink::commandCallback(
         cJSON *result = cJSON_CreateObject();
         cJSON_AddBoolToObject(result, "ok", true);
         return result;
+    }
+    if (strcmp(command, "file.download") == 0) {
+        // Runs on the noise_ctrl task: validate inline, download on its
+        // own task and answer later via file_download_done ({"_async":true}).
+        cJSON *url = cJSON_GetObjectItem(params, "url");
+        cJSON *name = cJSON_GetObjectItem(params, "name");
+        if (!cJSON_IsString(url) || !url->valuestring || !url->valuestring[0]) {
+            return command_error("missing_param", "url is required");
+        }
+        if (!cJSON_IsString(name) || !name->valuestring || !name->valuestring[0]) {
+            return command_error("missing_param", "name is required");
+        }
+        if (strncasecmp(url->valuestring, "http://", 7) != 0 &&
+            strncasecmp(url->valuestring, "https://", 8) != 0) {
+            return command_error("invalid_params", "url must be http:// or https://");
+        }
+        if (!file_download_name_ok(name->valuestring)) {
+            return command_error("invalid_params", "name must be 1-32 chars of A-Za-z0-9_");
+        }
+        const char *code = nullptr;
+        const char *message = nullptr;
+        if (!file_download_start(url->valuestring, name->valuestring, session_generation,
+                                 request_id, &code, &message)) {
+            return command_error(code, message);
+        }
+        cJSON *async = cJSON_CreateObject();
+        cJSON_AddBoolToObject(async, "_async", true);
+        return async;
     }
     if (strcmp(command, "voice.configure") == 0) {
         return voice_configure_command(params);

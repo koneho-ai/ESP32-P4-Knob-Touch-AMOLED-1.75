@@ -26,10 +26,8 @@ constexpr int kReloadW = 160;
 constexpr int kReloadH = 36;
 // The key face is the keycap photo, 72x72, filling the square button.
 // The button itself carries no background color — the key is just the
-// photo on the dark screen. With a label the image zooms to 80% so
-// the text fits under it.
+// photo on the dark screen. No label text under the keys.
 constexpr int kFacePx = 72;
-constexpr int kFaceZoomLabel = 205; // 205/256 = 80%
 
 constexpr uint32_t kColorBackground = 0x0E0E10;
 constexpr uint32_t kColorTitle = 0xE8E8E8;
@@ -111,15 +109,6 @@ bool MacroPadUi::create(lv_obj_t *parent, KeyCallback key_cb, ReloadCallback rel
         view.img = lv_img_create(view.btn);
         lv_obj_set_size(view.img, kFacePx, kFacePx);
         lv_obj_center(view.img);
-
-        view.label = lv_label_create(view.btn);
-        lv_obj_set_style_text_font(view.label, &lv_font_montserrat_12, LV_PART_MAIN);
-        lv_obj_set_style_text_color(view.label, lv_color_hex(0xE8E8E8), LV_PART_MAIN);
-        lv_label_set_long_mode(view.label, LV_LABEL_LONG_CLIP);
-        lv_obj_set_width(view.label, kKeyW - 4);
-        lv_obj_set_style_text_align(view.label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-        lv_obj_align(view.label, LV_ALIGN_BOTTOM_MID, 0, -3);
-        lv_obj_add_flag(view.label, LV_OBJ_FLAG_HIDDEN);
     }
 
     _footer = lv_label_create(_root);
@@ -180,18 +169,10 @@ void MacroPadUi::setConfig(const MacroPadConfig &config)
         bool assigned = key.action.type != MacroPadAction::Type::None;
         view.assigned = assigned;
         lv_obj_set_style_img_opa(view.img, assigned ? LV_OPA_COVER : LV_OPA_40, LV_PART_MAIN);
-        if (key.label[0] != '\0') {
-            lv_label_set_text(view.label, key.label);
-            lv_obj_clear_flag(view.label, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_set_style_opa(view.label, assigned ? LV_OPA_COVER : LV_OPA_50, LV_PART_MAIN);
-            // Icon up a little and zoomed out so the label fits under it.
-            lv_img_set_zoom(view.img, kFaceZoomLabel);
-            lv_obj_align(view.img, LV_ALIGN_CENTER, 0, -7);
-        } else {
-            lv_obj_add_flag(view.label, LV_OBJ_FLAG_HIDDEN);
-            lv_img_set_zoom(view.img, LV_ZOOM_NONE);
-            lv_obj_align(view.img, LV_ALIGN_CENTER, 0, 0);
-        }
+        // No label text under the keys: the photo always fills the
+        // button at full size.
+        lv_img_set_zoom(view.img, LV_ZOOM_NONE);
+        lv_obj_align(view.img, LV_ALIGN_CENTER, 0, 0);
     }
 }
 

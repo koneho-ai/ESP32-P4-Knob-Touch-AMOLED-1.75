@@ -26,7 +26,7 @@ public:
     bool create(lv_obj_t *parent, KeyCallback key_cb, ReloadCallback reload_cb, void *ctx);
     void destroy();
 
-    // Applies a config to the grid (colors, icons, labels, dimming of
+    // Applies a config to the grid (colors, icons, dimming of
     // unassigned keys). Cheap enough to call on every reload.
     void setConfig(const MacroPadConfig &config);
 
@@ -47,7 +47,6 @@ private:
     struct KeyView {
         lv_obj_t *btn = nullptr;
         lv_obj_t *img = nullptr;
-        lv_obj_t *label = nullptr;
         bool assigned = false; // drives the pressed/released image opacity
     };
 

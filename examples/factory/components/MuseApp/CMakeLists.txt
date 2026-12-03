@@ -28,8 +28,10 @@ idf_component_register(
         esp_app_format
         esp_audio_codec
         esp_event
+        esp_http_client
         esp_netif
         esp_timer
+        mbedtls
         nvs_flash
 )
 

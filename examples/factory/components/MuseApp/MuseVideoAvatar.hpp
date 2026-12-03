@@ -22,13 +22,13 @@ namespace esp_brookesia::apps {
 /*
  * MuseVideoAvatar — the Muse app's video avatar.
  *
- * Plays the 232x232 MJPEG AVI clips from /sdcard/avatar/ (the same clips
- * the AvatarSpike preview cycled) as the avatar face, in place of the
- * procedural muse_pixel avatar. The frame is HW-JPEG-decoded, then
- * upscaled to the full 466x466 display with the P4's PPA (Pixel
- * Processing Accelerator) into a PSRAM buffer that an lv_image shows, so
- * the ring, captions, mic meter and state label keep working around it
- * (unlike the spike's Mode A dummy-draw, which pauses LVGL).
+ * Plays the MJPEG AVI clips from /sdcard/avatar/ as the avatar face, in
+ * place of the procedural muse_pixel avatar. A 466x466 clip is
+ * HW-JPEG-decoded and copied 1:1 into the full-screen PSRAM buffer that
+ * an lv_image shows; a legacy 232x232 clip is upscaled to 466x466 with
+ * the P4's PPA (Pixel Processing Accelerator) first. Either way the ring,
+ * captions, mic meter and state label keep working around it (unlike the
+ * spike's Mode A dummy-draw, which pauses LVGL).
  *
  * The spike's Mode B (LVGL image) showed corrupted video: its HW decode
  * returns rows at the MCU-aligned stride (240 px for a 232 px frame) and
@@ -47,7 +47,7 @@ namespace esp_brookesia::apps {
  */
 class MuseVideoAvatar {
 public:
-    static constexpr int kSrcPx = 232;   /* clip frame size */
+    static constexpr int kSrcPx = 232;   /* legacy clip frame size (466 clips copy 1:1) */
     static constexpr int kOutPx = 466;   /* display size (full screen) */
     static constexpr const char *kClipDir = "/sdcard/avatar";
     static constexpr size_t kPoolBytes = 512 * 1024;   /* media_reader frame pool */
@@ -99,6 +99,10 @@ private:
     bool openClip(const char *clip);
     void closeClip();
     bool decodeFrame(const uint8_t *data, size_t len);
+    /* Copy a decoded kOutPx frame 1:1 into the output buffer (no
+     * upscale). The source is at the decoder's stride, the output at
+     * kOutPx. */
+    bool copyFrame(const uint8_t *pixels, uint16_t stride_px, uint16_t rows);
     /* Upscale a decoded kSrcPx frame (at decoder stride) to the kOutPx
      * output buffer with the PPA. Falls back to a software nearest-
      * neighbour upscale when the PPA is unavailable or fails. */

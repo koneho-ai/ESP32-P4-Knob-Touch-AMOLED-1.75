@@ -22,32 +22,93 @@ namespace {
 constexpr const char *TAG = "macropad_config";
 constexpr size_t kMaxFileBytes = 16 * 1024;
 
-// The photo layout, row-major: icon name, default action. Only the
-// media keys are wired by default; the rest are unassigned until the
-// user maps them in the config file. Mic mute stays unassigned on
-// purpose: macOS answers no HID usage for it (see MacroPadHid.hpp),
-// so a default there would be a dead key.
+void copy_string(char *dst, size_t dst_size, const char *src);
+
+// Builders for the compiled-in default actions. The defaults are full
+// MacroPadActions (not just consumer usages) so every key does
+// something sensible for its photo even with no config file on the
+// card. Text is ASCII only (the type-text path has a US-layout map),
+// so the playful keys type a short word instead of an emoji.
+MacroPadAction consumer_action(uint16_t usage)
+{
+    MacroPadAction a;
+    a.type = MacroPadAction::Type::Consumer;
+    a.consumer_usage = usage;
+    return a;
+}
+
+MacroPadAction combo_action(uint8_t modifiers, uint8_t key)
+{
+    MacroPadAction a;
+    a.type = MacroPadAction::Type::Combo;
+    a.modifiers = modifiers;
+    a.keys[0] = key;
+    a.key_count = 1;
+    return a;
+}
+
+MacroPadAction text_action(const char *text)
+{
+    MacroPadAction a;
+    a.type = MacroPadAction::Type::Text;
+    copy_string(a.text, sizeof(a.text), text);
+    return a;
+}
+
+// Spotlight app launch: Cmd+Space, type the app name, Enter. The
+// delays give Spotlight time to open and to rank the app first.
+MacroPadAction open_app_action(const char *app)
+{
+    MacroPadAction a;
+    a.type = MacroPadAction::Type::Macro;
+    MacroPadAction::Step &open = a.steps[0];
+    open.kind = MacroPadAction::Step::Kind::Combo;
+    open.modifiers = macropad_hid_modifier("cmd");
+    open.keys[0] = macropad_hid_key("space");
+    open.key_count = 1;
+    a.steps[1].kind = MacroPadAction::Step::Kind::Delay;
+    a.steps[1].delay_ms = 300;
+    a.steps[2].kind = MacroPadAction::Step::Kind::Text;
+    copy_string(a.steps[2].text, sizeof(a.steps[2].text), app);
+    a.steps[3].kind = MacroPadAction::Step::Kind::Delay;
+    a.steps[3].delay_ms = 300;
+    MacroPadAction::Step &go = a.steps[4];
+    go.kind = MacroPadAction::Step::Kind::Combo;
+    go.keys[0] = macropad_hid_key("enter");
+    go.key_count = 1;
+    a.step_count = 5;
+    return a;
+}
+
+// The photo layout, row-major: icon name, default action. Every key
+// has a default that fits its photo; the profile overrides any of
+// them, and a null/"none" action in the profile still turns a key off.
+// Mic mute has no HID usage on macOS (see MacroPadHid.hpp), so it maps
+// to Cmd+Shift+M, the Zoom/Teams mic toggle.
 struct DefaultKey {
     const char *icon;
-    uint16_t consumer_usage;  // 0 = unassigned
+    MacroPadAction action;
 };
 
-constexpr DefaultKey kDefaults[MacroPadConfig::kKeyCount] = {
-    {"ufo",        0},        // row 1: orange saucer
-    {"bowl",       0},        // beige dog bowl + bone
-    {"smiley",     0},        // black smiley face
-    {"play_pause", 0xCD},     // black play/pause
-    {"mute",       0xE2},     // black mute speaker
-    {"husky",      0},        // row 2: black/white husky face
-    {"df",         0},        // light blue-grey DF chevron
-    {"fox",        0},        // brown fox with glasses
-    {"globe",      0},        // black globe
-    {"chat",       0},        // black chat bubble
-    {"paw",        0},        // row 3: tan paw print
-    {"check",      0},        // green checkmark
-    {"mic_mute",   0},        // black mic muted (unassigned: no HID path)
-    {"mail",       0},        // black envelope
-    {"folder",     0},        // black folder
+const DefaultKey kDefaults[MacroPadConfig::kKeyCount] = {
+    {"ufo",        consumer_action(0xB8)},        // row 1: orange saucer - eject (beam up)
+    {"bowl",       text_action("woof")},           // beige dog bowl + bone
+    {"smiley",     combo_action(macropad_hid_modifier("cmd") | macropad_hid_modifier("ctrl"),
+                                macropad_hid_key("space"))},  // black smiley - emoji picker
+    {"play_pause", consumer_action(0xCD)},        // black play/pause
+    {"mute",       consumer_action(0xE2)},        // black mute speaker
+    {"husky",      text_action("awoo")},           // row 2: black/white husky face
+    {"df",         consumer_action(0xB5)},        // light blue-grey DF chevron - next track
+    {"fox",        text_action("fox")},            // brown fox with glasses
+    {"globe",      combo_action(macropad_hid_modifier("cmd"),
+                                macropad_hid_key("space"))},  // black globe - Spotlight
+    {"chat",       open_app_action("WhatsApp")},   // black chat bubble
+    {"paw",        text_action("paw")},            // row 3: tan paw print
+    {"check",      combo_action(0, macropad_hid_key("enter"))},  // green checkmark - confirm
+    {"mic_mute",   combo_action(macropad_hid_modifier("cmd") | macropad_hid_modifier("shift"),
+                                macropad_hid_key("m"))},  // black mic muted - Zoom/Teams toggle
+    {"mail",       open_app_action("Mail")},       // black envelope
+    {"folder",     open_app_action("Finder")},     // black folder
 };
 
 void copy_string(char *dst, size_t dst_size, const char *src)
@@ -213,10 +274,7 @@ void macropad_config_defaults(MacroPadConfig &config)
     config = kZeroConfig;
     for (int i = 0; i < MacroPadConfig::kKeyCount; i++) {
         copy_string(config.keys[i].icon, sizeof(config.keys[i].icon), kDefaults[i].icon);
-        if (kDefaults[i].consumer_usage != 0) {
-            config.keys[i].action.type = MacroPadAction::Type::Consumer;
-            config.keys[i].action.consumer_usage = kDefaults[i].consumer_usage;
-        }
+        config.keys[i].action = kDefaults[i].action;
     }
     config.knob_cw.type = MacroPadAction::Type::Consumer;
     config.knob_cw.consumer_usage = 0xE9;  // volume up
