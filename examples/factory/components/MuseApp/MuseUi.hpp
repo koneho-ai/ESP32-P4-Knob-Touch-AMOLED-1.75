@@ -258,6 +258,9 @@ private:
     void updateMeter();
     /* Shake -> dizzy: poll the IMU and trigger the dizzy clip on a shake. */
     void updateShake();
+    /* Auto-rotate: poll the IMU and rotate the display when the board is
+     * on its side or upside down. */
+    void updateOrientation();
     /* Show the caption scrim only while video is on and a caption shows. */
     void updateCaptionScrim();
     void setMeterVisible(bool visible);
@@ -372,6 +375,10 @@ private:
     int64_t _shake_holdoff_until_us = 0;    /* 1.5 s after a trigger */
     int64_t _shake_cooldown_until_us = 0;   /* 6 s after a trigger */
     int64_t _dizzy_until_us = 0;            /* dizzy clip window (4 s) */
+    /* Auto-rotate: QMI8658 via imu_service, polled from frameTick. */
+    int64_t _orient_last_poll_us = 0;
+    int _orient_pending = -1;               /* candidate rotation (0/90/180/270), -1 = none */
+    int64_t _orient_pending_since_us = 0;   /* when the candidate first appeared */
     bool _imu_started = false;
     char _speaking_clip[32] = "speaking";
     char _idle_clip[32] = "gentle";   /* current idle clip (random pool) */

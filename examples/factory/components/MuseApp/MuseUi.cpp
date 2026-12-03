@@ -17,6 +17,7 @@
 #include "board_app.h"
 #include "imu_service.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "lvgl.h"
 #include "src/draw/lv_image_decoder_private.h"   /* custom decoder (dec->name) */
@@ -31,6 +32,8 @@ extern "C" {
 }
 
 namespace esp_brookesia::apps {
+
+static const char *TAG = "muse_ui";
 
 namespace {
 
@@ -662,6 +665,8 @@ void MuseUi::destroyView()
     _shake_last_sign = 0;
     _shake_holdoff_until_us = 0;
     _shake_cooldown_until_us = 0;
+    _orient_pending = -1;
+    _orient_last_poll_us = 0;
     // Liveness off first (under the mutex, so a download in flight either
     // finishes before this or refuses after), then free the image buffer
     // while the mutex still serializes with the download task.
@@ -1396,6 +1401,9 @@ void MuseUi::frameTick()
     /* Shake -> dizzy (idle only). Runs before the video pick so a shake
      * shows the dizzy clip on the same tick. */
     updateShake();
+    /* Auto-rotate: turn the UI when the board is on its side or upside
+     * down. Runs on the same tick as the shake poll. */
+    updateOrientation();
     /* Idle variety: once the current idle clip has looped, pick a new
      * random one (different from the one just played). The new clip
      * starts at loops()=0, so the tracker resets on a successful pick;
@@ -1802,6 +1810,76 @@ void MuseUi::updateShake()
     _shake_cooldown_until_us = now + 6000000; /* 6 s cooldown */
     _shake_swings = 0;
     _shake_last_sign = 0;
+}
+
+/*
+ * Auto-rotate: turn the UI when the board is on its side or upside down.
+ * The accel is in the screen's frame (x right, y top, z out; face-up reads
+ * (0, 0, 1)) and points up in the world, so the LVGL rotation that keeps
+ * the UI upright is the quantized atan2(ax, ay): 0 upright, 90 top points
+ * left, 180 upside down, 270 top points right. A 90 clockwise turn of the
+ * board gives atan2 = 270, and LVGL 270 is a 90 counter-clockwise turn of
+ * the content, which puts content-up on the screen's left — the side that
+ * is up in the world — so the mapping is direct, no sign flip.
+ * Only rotates when the in-plane gravity is clear (max(|ax|, |ay|) > 0.7 g);
+ * lying flat keeps the current rotation. A new orientation must hold for
+ * 400 ms before it is applied, and quantizing to the nearest 90 is itself
+ * the 45 hysteresis: a new quadrant is only the nearest one once the angle
+ * is more than 45 from the current rotation. Uses the existing imu_service;
+ * if it has no sample yet (still calibrating) or is gone, this silently
+ * does nothing. LVGL 9 rotates touch with the display (indev_pointer_proc
+ * calls lv_display_rotate_point), so no touch transform is needed. The
+ * display is square (466x466), so 90/270 do not change the resolution.
+ * Display-level, so the video, overlays and knob all rotate with it.
+ */
+void MuseUi::updateOrientation()
+{
+    if (!_imu_started) {
+        return;
+    }
+    const int64_t now = esp_timer_get_time();
+    if (now - _orient_last_poll_us < 200000) {
+        return;   /* ~200 ms poll: 5x per second */
+    }
+    _orient_last_poll_us = now;
+    imu_sample_t s;
+    if (imu_service_get(&s) != ESP_OK) {
+        return;
+    }
+    const float ax = s.accel[0];
+    const float ay = s.accel[1];
+    if (fmaxf(fabsf(ax), fabsf(ay)) <= 0.7f) {
+        _orient_pending = -1;   /* flat or free-fall: keep the rotation */
+        return;
+    }
+    /* Physical rotation, quantized to the nearest 90. atan2f returns
+     * [-pi, pi]; normalize to [0, 360). */
+    float deg = atan2f(ax, ay) * 180.0f / 3.14159265f;
+    if (deg < 0.0f) {
+        deg += 360.0f;
+    }
+    const int quant = ((int)(deg + 45.0f) / 90 % 4) * 90;
+    lv_display_t *disp = lv_display_get_default();
+    if (!disp) {
+        return;
+    }
+    /* lv_display_rotation_t is the sequential enum 0/1/2/3 for 0/90/180/270. */
+    const int current = (int)lv_display_get_rotation(disp) * 90;
+    if (quant == current) {
+        _orient_pending = -1;
+        return;
+    }
+    if (quant != _orient_pending) {
+        _orient_pending = quant;
+        _orient_pending_since_us = now;
+        return;
+    }
+    if (now - _orient_pending_since_us < 400000) {
+        return;   /* not stable yet */
+    }
+    _orient_pending = -1;
+    lv_display_set_rotation(disp, (lv_display_rotation_t)(quant / 90));
+    ESP_LOGI(TAG, "auto-rotate: %d -> %d (ax %.2f ay %.2f)", current, quant, ax, ay);
 }
 
 int MuseUi::replyBottom(int w, int ring_in)
