@@ -235,11 +235,19 @@ bool MuseVideoAvatar::tick()
 /*
  * Decode one MJPEG frame into _frame_buf. The HW decoder returns rows at
  * the MCU-aligned stride (240 px for a 232 px frame, 480 px for a 466 px
- * frame); copying that buffer flat into a tightly-packed image shears
- * every row (the spike's Mode B corruption). Copy row by row from the
- * decoder's stride instead. A 466x466 frame is copied 1:1 with the PPA
- * SRM at scale 1.0 (CPU memcpy fallback); a 232x232 frame is upscaled
- * to 466x466 with the PPA.
+ * frame, 464 px for a 464 px frame); copying that buffer flat into a
+ * tightly-packed image shears every row (the spike's Mode B corruption).
+ * Copy row by row from the decoder's stride instead. A 466x466 frame is
+ * copied 1:1 with the PPA SRM at scale 1.0 (CPU memcpy fallback); a
+ * 464x464 frame is copied 1:1 centred into the 466x466 buffer (PPA at
+ * scale 1.0 with the output block offset, CPU fallback); a 232x232
+ * frame is upscaled to 466x466 with the PPA.
+ *
+ * Note: 466 is not divisible by 8, so the HW JPEG decoder rejects
+ * 466x466 frames ("Picture sizes not divisible by 8 are not
+ * supported") and they fall back to slow software decode. 464 is
+ * divisible by 8, so 464x464 frames HW-decode. The per-frame perf
+ * log counts hw vs sw decodes, which confirms this on hardware.
  */
 bool MuseVideoAvatar::decodeFrame(const uint8_t *data, size_t len)
 {
@@ -324,12 +332,17 @@ bool MuseVideoAvatar::decodeFrame(const uint8_t *data, size_t len)
         }
     }
 
-    if (!pixels || w != h || (w != kSrcPx && w != kOutPx)) {
+    if (!pixels || w != h || (w != kSrcPx && w != kOutPx && w != kMidPx)) {
         return false;
     }
     if (w == kOutPx) {
         /* Already full-screen: copy 1:1, no PPA upscale. */
         return copyFrame(pixels, stride_px, rows_px);
+    }
+    if (w == kMidPx) {
+        /* Current 464x464 clip: copy 1:1 centred into the 466x466
+         * buffer (1 px border). No scaling, so it stays pixel-sharp. */
+        return copyFrame464(pixels, stride_px, rows_px);
     }
     /* Legacy 232x232 clip: upscale the decoded frame (at the decoder's
      * stride) to the full 466x466 output buffer with the PPA. */
@@ -403,6 +416,93 @@ bool MuseVideoAvatar::copyFrame(const uint8_t *pixels, uint16_t stride_px, uint1
     }
     _stat_copy_cpu++;
     return true;
+}
+
+/*
+ * Copy a decoded kMidPx frame 1:1 into _frame_buf, centred: the 464x464
+ * block goes at offset (1,1) in the 466x466 buffer, leaving a 1 px
+ * border that is cleared to black. No scaling, so a 464x464 clip stays
+ * pixel-sharp, and the 2 px difference from the screen is invisible
+ * on a 1.75" round display. The copy goes through the PPA SRM at
+ * scale 1.0 (the SRM driver only constrains block offsets to even
+ * values for YUV420/YUV422; RGB565 has no such constraint, so offset
+ * 1 is valid, and 1 + 464 fits the 466 picture); on any PPA failure
+ * it falls back to the CPU memcpy so the frame is always correct.
+ */
+bool MuseVideoAvatar::copyFrame464(const uint8_t *pixels, uint16_t stride_px, uint16_t rows)
+{
+    if (!_frame_buf || !pixels || rows < kMidPx) {
+        return false;
+    }
+    constexpr int kOff = (kOutPx - kMidPx) / 2;   /* 1 px border on each side */
+    if (_ppa) {
+        ppa_srm_oper_config_t cfg = {};
+        cfg.in.buffer = pixels;
+        cfg.in.pic_w = stride_px;
+        cfg.in.pic_h = rows;
+        cfg.in.block_w = kMidPx;
+        cfg.in.block_h = kMidPx;
+        cfg.in.block_offset_x = 0;
+        cfg.in.block_offset_y = 0;
+        cfg.in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+        cfg.out.buffer = _frame_buf;
+        cfg.out.buffer_size = ALIGN_UP((size_t)kOutPx * kOutPx * 2, _cache_line);
+        cfg.out.pic_w = kOutPx;
+        cfg.out.pic_h = kOutPx;
+        cfg.out.block_offset_x = kOff;
+        cfg.out.block_offset_y = kOff;
+        cfg.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+        cfg.rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
+        cfg.scale_x = 1.0f;
+        cfg.scale_y = 1.0f;
+        cfg.mirror_x = 0;
+        cfg.mirror_y = 0;
+        cfg.rgb_swap = 0;
+        cfg.byte_swap = 0;
+        cfg.mode = PPA_TRANS_MODE_BLOCKING;
+        const int64_t t0 = esp_timer_get_time();
+        const esp_err_t pr = ppa_do_scale_rotate_mirror(_ppa, &cfg);
+        const uint64_t dt = (uint64_t)(esp_timer_get_time() - t0);
+        _stat_copy_us += dt;
+        if (dt > _stat_copy_max_us) {
+            _stat_copy_max_us = dt;
+        }
+        if (pr == ESP_OK) {
+            clearBorder();
+            _stat_copy_ppa++;
+            return true;
+        }
+        ESP_LOGW(MVAV_TAG, "PPA 464 centred copy failed; CPU fallback");
+    }
+    const int64_t t0 = esp_timer_get_time();
+    const uint16_t *src = reinterpret_cast<const uint16_t *>(pixels);
+    uint16_t *dst = reinterpret_cast<uint16_t *>(_frame_buf);
+    for (int y = 0; y < kMidPx; y++) {
+        memcpy(dst + (size_t)(y + kOff) * kOutPx + kOff,
+               src + (size_t)y * stride_px,
+               (size_t)kMidPx * sizeof(uint16_t));
+    }
+    clearBorder();
+    const uint64_t dt = (uint64_t)(esp_timer_get_time() - t0);
+    _stat_copy_us += dt;
+    if (dt > _stat_copy_max_us) {
+        _stat_copy_max_us = dt;
+    }
+    _stat_copy_cpu++;
+    return true;
+}
+
+void MuseVideoAvatar::clearBorder()
+{
+    /* 1 px black border around the centred 464x464 frame. */
+    uint16_t *dst = reinterpret_cast<uint16_t *>(_frame_buf);
+    memset(dst, 0, (size_t)kOutPx * sizeof(uint16_t));   /* top row */
+    memset(dst + (size_t)(kOutPx - 1) * kOutPx, 0,
+           (size_t)kOutPx * sizeof(uint16_t));           /* bottom row */
+    for (int y = 1; y < kOutPx - 1; y++) {
+        dst[(size_t)y * kOutPx] = 0;                     /* left column */
+        dst[(size_t)y * kOutPx + (kOutPx - 1)] = 0;      /* right column */
+    }
 }
 
 /*

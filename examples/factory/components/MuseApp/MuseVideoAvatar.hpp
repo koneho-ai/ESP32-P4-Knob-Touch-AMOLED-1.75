@@ -25,10 +25,13 @@ namespace esp_brookesia::apps {
  * Plays the MJPEG AVI clips from /sdcard/avatar/ as the avatar face, in
  * place of the procedural muse_pixel avatar. A 466x466 clip is
  * HW-JPEG-decoded and copied 1:1 into the full-screen PSRAM buffer that
- * an lv_image shows; a legacy 232x232 clip is upscaled to 466x466 with
- * the P4's PPA (Pixel Processing Accelerator) first. Either way the ring,
- * captions, mic meter and state label keep working around it (unlike the
- * spike's Mode A dummy-draw, which pauses LVGL).
+ * an lv_image shows; a 464x464 clip (the current clips: 464 is divisible
+ * by 8, so the HW JPEG decoder accepts it, unlike 466) is copied 1:1
+ * centred into the same buffer with a 1 px border; a legacy 232x232
+ * clip is upscaled to 466x466 with the P4's PPA (Pixel Processing
+ * Accelerator) first. Either way the ring, captions, mic meter and
+ * state label keep working around it (unlike the spike's Mode A
+ * dummy-draw, which pauses LVGL).
  *
  * The spike's Mode B (LVGL image) showed corrupted video: its HW decode
  * returns rows at the MCU-aligned stride (240 px for a 232 px frame) and
@@ -48,6 +51,8 @@ namespace esp_brookesia::apps {
 class MuseVideoAvatar {
 public:
     static constexpr int kSrcPx = 232;   /* legacy clip frame size (466 clips copy 1:1) */
+    static constexpr int kMidPx = 464;   /* current clip frame size: divisible by 8, so the
+                                          * HW JPEG decoder accepts it (466 is not) */
     static constexpr int kOutPx = 466;   /* display size (full screen) */
     static constexpr const char *kClipDir = "/sdcard/avatar";
     static constexpr size_t kPoolBytes = 512 * 1024;   /* media_reader frame pool */
@@ -106,6 +111,16 @@ private:
      * budget); falls back to the row-by-row CPU copy on any PPA
      * failure. */
     bool copyFrame(const uint8_t *pixels, uint16_t stride_px, uint16_t rows);
+    /* Copy a decoded kMidPx frame 1:1 into the output buffer, centred
+     * (a 1 px border around it, cleared to black). The source is at the
+     * decoder's stride, the output at kOutPx. Uses the PPA SRM at
+     * scale 1.0 with the output block offset to the centre when
+     * available (RGB565 has no even-offset constraint in the SRM
+     * driver, so offset 1 is valid); falls back to the row-by-row CPU
+     * copy on any PPA failure. */
+    bool copyFrame464(const uint8_t *pixels, uint16_t stride_px, uint16_t rows);
+    /* Clear the 1 px border around the centred kMidPx frame to black. */
+    void clearBorder();
     /* Upscale a decoded kSrcPx frame (at decoder stride) to the kOutPx
      * output buffer with the PPA. Falls back to a software nearest-
      * neighbour upscale when the PPA is unavailable or fails. */
