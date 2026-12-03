@@ -73,6 +73,28 @@ bool led_status_show_text(const char *text, uint32_t duration_ms);
 // Factory addition: hide the text overlay, bringing the avatar back.
 void led_status_hide_text(void);
 
+// Factory addition (not in the SDK): show a QR code for the text as a
+// full-screen white overlay over the avatar. Dismissed by a tap or by
+// led_status_show_animation(). Returns false without a display.
+bool led_status_show_qr(const char *text);
+// Factory addition: hide the QR overlay, bringing the avatar back.
+void led_status_hide_qr(void);
+
+// Factory addition (not in the SDK): show a notification — a coloured
+// ring at the screen edge plus the text on the text overlay. flash_ms
+// is the ring flash period in ms (0 = steady ring); duration_ms > 0
+// auto-dismisses after that time, 0 stays until a tap or
+// led_status_show_animation() dismisses it.
+void led_status_show_notify(uint32_t color, uint32_t flash_ms, const char *text, uint32_t duration_ms);
+// Factory addition: hide the notification (ring + text).
+void led_status_hide_notify(void);
+// Factory addition: whether a notification is currently showing.
+bool led_status_notify_active(void);
+// Factory addition: run cb(ctx) when the notification is dismissed
+// (tap, auto-dismiss, or show_animation) so the caller can stop its
+// sound task. Pass NULL to clear.
+void led_status_set_notify_dismiss_callback(void (*cb)(void *), void *ctx);
+
 // What the voice chat is doing, shown on the LED ring in place of the
 // connection status until it is back to idle. An error flashes red three
 // times and then returns to idle by itself.
