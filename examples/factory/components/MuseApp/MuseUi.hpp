@@ -388,6 +388,7 @@ private:
     int64_t _orient_last_poll_us = 0;
     int _orient_pending = -1;               /* candidate rotation (0/90/180/270), -1 = none */
     int64_t _orient_pending_since_us = 0;   /* when the candidate first appeared */
+    int64_t _orient_last_diag_us = 0;       /* last 1 Hz orient diagnostic */
     bool _imu_started = false;
     char _speaking_clip[32] = "speaking";
     char _idle_clip[32] = "gentle";   /* current idle clip (random pool) */
