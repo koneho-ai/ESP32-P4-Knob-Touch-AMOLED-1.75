@@ -703,10 +703,11 @@ muse_mode_t MuseUi::avatarMode(Mode mode)
 void MuseUi::setMode(Mode mode)
 {
     if (_mode != mode) {
-        /* Each return to Ready is a new idle period: alternate the idle
-         * clip between gentle and playful. */
+        /* Each return to Ready is a new idle period: pick a random idle
+         * clip from the pool. */
         if (mode == Mode::Ready) {
-            _idle_alternate = !_idle_alternate;
+            pickIdleClip();
+            _idle_rotated_at_loops = 0;
         }
         _mode = mode;
         _avatar_mode = avatarMode(mode);
@@ -1113,6 +1114,19 @@ void MuseUi::frameTick()
     /* Shake -> dizzy (idle only). Runs before the video pick so a shake
      * shows the dizzy clip on the same tick. */
     updateShake();
+    /* Idle variety: once the current idle clip has looped, pick a new
+     * random one (different from the one just played). The new clip
+     * starts at loops()=0, so the tracker resets on a successful pick;
+     * a failed pick retries after the next loop. */
+    if (_mode == Mode::Ready && _video_active && _video.clip() &&
+            strcmp(_video.clip(), _idle_clip) == 0 &&
+            _video.loops() > _idle_rotated_at_loops) {
+        if (pickIdleClip()) {
+            _idle_rotated_at_loops = 0;
+        } else {
+            _idle_rotated_at_loops = _video.loops();
+        }
+    }
     updateCaptionScrim();
     /* Video avatar (Phase 4.5): the clip for the current mode and mood,
      * or the procedural avatar when no clip is available. */
@@ -1268,9 +1282,56 @@ void MuseUi::setCanvasPx(int px)
 
 /* ---- Video avatar (Phase 4.5) ---- */
 
+/* Idle pool: gentle idle clips, played at random while the app is idle.
+ * Only clips whose .avi is actually on the SD card are eligible, so the
+ * pool degrades gracefully to gentle/playful until the new idle clips
+ * are pushed over file.download. */
+static const char *kIdlePool[] = {
+    "gentle", "playful", "idle-blink", "idle-sway", "idle-look",
+    "idle-breathe", "idle-wave",
+};
+static constexpr int kIdlePoolCount =
+    (int)(sizeof(kIdlePool) / sizeof(kIdlePool[0]));
+
+static bool idleClipExists(const char *clip)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/sdcard/avatar/%s.avi", clip);
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        fclose(f);
+        return true;
+    }
+    return false;
+}
+
 const char *MuseUi::idleClip()
 {
-    return _idle_alternate ? "playful" : "gentle";
+    return _idle_clip;
+}
+
+/* Pick a random idle clip from the pool, different from the one just
+ * played and present on the SD card. Returns false when nothing else is
+ * eligible (keeps the current clip). */
+bool MuseUi::pickIdleClip()
+{
+    const char *eligible[kIdlePoolCount];
+    int n = 0;
+    for (int i = 0; i < kIdlePoolCount; i++) {
+        if (strcmp(kIdlePool[i], _idle_clip) == 0) {
+            continue;   /* not the one just played */
+        }
+        if (idleClipExists(kIdlePool[i])) {
+            eligible[n++] = kIdlePool[i];
+        }
+    }
+    if (n == 0) {
+        return false;
+    }
+    const char *pick = eligible[esp_random() % (uint32_t)n];
+    strncpy(_idle_clip, pick, sizeof(_idle_clip) - 1);
+    _idle_clip[sizeof(_idle_clip) - 1] = '\0';
+    return true;
 }
 
 void MuseUi::refreshSpeakingClip()

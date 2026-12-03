@@ -221,10 +221,11 @@ bool MuseVideoAvatar::tick()
 
 /*
  * Decode one MJPEG frame into _frame_buf. The HW decoder returns rows at
- * the MCU-aligned stride (240 px for a 232 px frame); copying that buffer
- * flat into a tightly-packed 232 px image shears every row (the spike's
- * Mode B corruption). Copy row by row from the decoder's stride to the
- * image's 232 px stride instead.
+ * the MCU-aligned stride (240 px for a 232 px frame, 480 px for a 466 px
+ * frame); copying that buffer flat into a tightly-packed image shears
+ * every row (the spike's Mode B corruption). Copy row by row from the
+ * decoder's stride instead. A 466x466 frame is copied 1:1 (no upscale);
+ * a 232x232 frame is upscaled to 466x466 with the PPA.
  */
 bool MuseVideoAvatar::decodeFrame(const uint8_t *data, size_t len)
 {
@@ -299,12 +300,36 @@ bool MuseVideoAvatar::decodeFrame(const uint8_t *data, size_t len)
         }
     }
 
-    if (!pixels || w != kSrcPx || h != kSrcPx) {
+    if (!pixels || w != h || (w != kSrcPx && w != kOutPx)) {
         return false;
     }
-    /* Upscale the decoded frame (at the decoder's stride) to the full
-     * 466x466 output buffer with the PPA. */
+    if (w == kOutPx) {
+        /* Already full-screen: copy 1:1, no PPA upscale. */
+        return copyFrame(pixels, stride_px, rows_px);
+    }
+    /* Legacy 232x232 clip: upscale the decoded frame (at the decoder's
+     * stride) to the full 466x466 output buffer with the PPA. */
     return upscaleFrame(pixels, stride_px, rows_px, w, h);
+}
+
+/*
+ * Copy a decoded kOutPx frame 1:1 into _frame_buf, row by row from the
+ * decoder's stride (480 px for HW, 466 px tightly packed for software)
+ * to the frame buffer's 466 px stride. No scaling, so a 466x466 clip
+ * stays pixel-sharp.
+ */
+bool MuseVideoAvatar::copyFrame(const uint8_t *pixels, uint16_t stride_px, uint16_t rows)
+{
+    if (!_frame_buf || !pixels || rows < kOutPx) {
+        return false;
+    }
+    const uint16_t *src = reinterpret_cast<const uint16_t *>(pixels);
+    uint16_t *dst = reinterpret_cast<uint16_t *>(_frame_buf);
+    for (int y = 0; y < kOutPx; y++) {
+        memcpy(dst + (size_t)y * kOutPx, src + (size_t)y * stride_px,
+               (size_t)kOutPx * sizeof(uint16_t));
+    }
+    return true;
 }
 
 /*

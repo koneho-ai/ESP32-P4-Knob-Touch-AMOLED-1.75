@@ -212,6 +212,7 @@ private:
     const char *videoClipForMode(muse_mode_t pose_mode);
     /* Idle alternates gentle/playful each time the app becomes ready. */
     const char *idleClip();
+    bool pickIdleClip();   /* random idle clip from the pool (on card) */
     /* Recompute the speaking clip from the reply (or user) text. */
     void refreshSpeakingClip();
     void imageSync();
@@ -331,7 +332,8 @@ private:
     int64_t _dizzy_until_us = 0;            /* dizzy clip window (4 s) */
     bool _imu_started = false;
     char _speaking_clip[32] = "speaking";
-    bool _idle_alternate = true;   /* first Ready toggles to gentle */
+    char _idle_clip[32] = "gentle";   /* current idle clip (random pool) */
+    uint32_t _idle_rotated_at_loops = 0;   /* loops() at last idle rotation */
 };
 
 } // namespace esp_brookesia::apps

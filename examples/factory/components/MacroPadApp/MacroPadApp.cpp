@@ -269,7 +269,7 @@ void MacroPadApp::loadConfigAndApply()
     if (!_ui || !_page_root) {
         return;
     }
-    // NOTE: MacroPadConfig is ~14 KB and the main task stack is 3584 bytes —
+    // NOTE: MacroPadConfig is ~14 KB and the main task stack is 3584 bytes -
     // a stack local here overflowed it and panic-looped the board.
     // Keep the scratch config on the heap instead.
     MacroPadConfig *fresh = new (std::nothrow) MacroPadConfig();
@@ -289,13 +289,15 @@ void MacroPadApp::loadConfigAndApply()
     _ui->setConfig(_config);
     char footer[128];
     if (from_file) {
-        snprintf(footer, sizeof(footer), "Config loaded from the card");
+        // Config came from the card: nothing to say, the keys speak
+        // for themselves.
+        footer[0] = '\0';
     } else if (strcmp(_config.error, "no file") == 0) {
-        snprintf(footer, sizeof(footer), "Defaults — add /macropad/config.json to remap");
+        snprintf(footer, sizeof(footer), "Defaults - add /macropad/config.json to remap");
     } else if (strcmp(_config.error, "no card") == 0) {
-        snprintf(footer, sizeof(footer), "Defaults — no card");
+        snprintf(footer, sizeof(footer), "Defaults - no card");
     } else {
-        snprintf(footer, sizeof(footer), "Config error — defaults (%s)", _config.error);
+        snprintf(footer, sizeof(footer), "Config error - defaults (%s)", _config.error);
     }
     _ui->setFooter(footer);
 }
@@ -327,7 +329,7 @@ void MacroPadApp::onKeyPressed(int index)
         xSemaphoreGive(_state_mutex);
     }
     if (action.type == MacroPadAction::Type::None) {
-        _ui->setFooter("Unassigned — map it in config.json");
+        _ui->setFooter("Unassigned - map it in config.json");
         return;
     }
     Job job;
@@ -477,7 +479,7 @@ void MacroPadApp::executeAction(const MacroPadAction &action)
 void MacroPadApp::executeCombo(uint8_t modifiers, const uint8_t *keys, uint8_t key_count)
 {
     if (!waitHostReady(kHostWaitMs)) {
-        setFooterSoon("No USB host — plug in USB-C");
+        setFooterSoon("No USB host - plug in USB-C");
         return;
     }
     if (!sendKeyboard(modifiers, keys, key_count)) {
@@ -490,7 +492,7 @@ void MacroPadApp::executeCombo(uint8_t modifiers, const uint8_t *keys, uint8_t k
 void MacroPadApp::executeConsumer(uint16_t usage)
 {
     if (!waitHostReady(kHostWaitMs)) {
-        setFooterSoon("No USB host — plug in USB-C");
+        setFooterSoon("No USB host - plug in USB-C");
         return;
     }
     if (!sendConsumer(usage)) {
@@ -503,7 +505,7 @@ void MacroPadApp::executeConsumer(uint16_t usage)
 void MacroPadApp::executeText(const char *text)
 {
     if (!waitHostReady(kHostWaitMs)) {
-        setFooterSoon("No USB host — plug in USB-C");
+        setFooterSoon("No USB host - plug in USB-C");
         return;
     }
     for (const char *p = text; *p && !_shutdown.load(); p++) {
@@ -565,7 +567,7 @@ void MacroPadApp::uiReloadCallback(void *ctx)
 void MacroPadApp::knobCallback(int steps, void *user_ctx)
 {
     // Runs in the knob task with the LVGL lock held: never block, never
-    // touch LVGL or the config — just queue the turn.
+    // touch LVGL or the config - just queue the turn.
     MacroPadApp *app = static_cast<MacroPadApp *>(user_ctx);
     if (!app->_visible.load() || !app->_job_queue) {
         return;
