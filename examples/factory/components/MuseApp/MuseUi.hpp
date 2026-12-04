@@ -217,6 +217,17 @@ public:
      * lock before arming the tap-clip state. */
     bool playEmote(const char *mood);
 
+    /* ---- Knob spin emote (build #70) ----
+     * Arm a random wheel-spinning clip for one full loop: spin-joy /
+     * spin-dizzy / spin-excited when the knob turns up (clockwise),
+     * spin-calm / spin-sleepy / spin-gentle when it turns down.
+     * Same one-loop tap reaction as playEmote. Throttled so fast
+     * spinning re-arms at most once a second (see playKnobEmote).
+     * Returns false when nothing was armed (throttled, or no clip
+     * from that pool is on the SD card yet). Safe from any task: it
+     * takes the display lock before arming the tap-clip state. */
+    bool playKnobEmote(bool up);
+
     lv_obj_t *root() const
     {
         return _root;
@@ -281,6 +292,11 @@ private:
     /* Idle alternates gentle/playful each time the app becomes ready. */
     const char *idleClip();
     bool pickIdleClip();   /* random idle clip from the pool (on card) */
+    /* Arm the one-loop tap reaction (display lock held). */
+    void armTapClipLocked(const char *clip);
+    /* Is a tap emote still playing (display lock held)? Mirrors the
+     * tap branch of videoClipForMode. */
+    bool knobEmoteActiveLocked() const;
     /* Recompute the speaking clip from the reply (or user) text. */
     void refreshSpeakingClip();
     void imageSync();
@@ -377,6 +393,9 @@ private:
     char _tap_clip[32] = {};
     bool _tap_armed = false;         /* tap clip picked, not yet playing */
     uint32_t _tap_until_loop = 0;    /* loop count the tap clip runs to */
+    /* Knob spin emote (build #70): when the last knob emote was armed
+     * (esp_timer_get_time, µs; 0 = none yet) — the throttle stamp. */
+    int64_t _knob_emote_at_us = 0;
     /* Volume ring: knob turns show the volume on the ring briefly. */
     int _volume_ring = -1;           /* 0..100 while showing, else -1 */
     int64_t _volume_show_until_us = 0;

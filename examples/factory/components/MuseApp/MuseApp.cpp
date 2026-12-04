@@ -939,6 +939,18 @@ void MuseApp::knobCallback(int steps, float speed_dps, void *user_ctx)
         instance->_ui->showToast(text);
         instance->_ui->showVolume(audio_service_get_volume());
     }
+    // Knob spin emote (build #70): a random wheel-spinning clip per
+    // direction — spin-joy/spin-dizzy/spin-excited turning up,
+    // spin-calm/spin-sleepy/spin-gentle turning down. Only in Ready
+    // (idle avatar): a turn must not hijack a conversation, a call,
+    // or pairing. The pick, the file-exists guard and the 1 s
+    // throttle live in MuseUi::playKnobEmote; it simply does nothing
+    // until the spin clips land on the SD card. Volume behaviour is
+    // unchanged (steps * 5).
+    if (steps != 0 && instance->_ui && instance->_visible.load() &&
+            instance->_state.load() == State::Ready && !instance->_in_call.load()) {
+        instance->_ui->playKnobEmote(steps > 0);
+    }
 }
 
 void MuseApp::pwrButtonCallback(pwr_button_event_t event, void *user_ctx)
