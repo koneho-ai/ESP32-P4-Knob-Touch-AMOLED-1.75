@@ -17,6 +17,7 @@
 #include "board_app.h"
 #include "imu_service.h"
 #include "rotation_service.h"  /* rotation_service_get_rotation, for currentRotationDeg */
+#include "rotation_helper.hpp"  /* rotate_point, for the voice-ring polygon */
 #include "esp_heap_caps.h"
 #include "esp_lcd_panel_commands.h"  /* LCD_CMD_MADCTL, for panel-level rotation */
 #include "esp_lcd_panel_io.h"        /* esp_lcd_panel_io_tx_param, for MADCTL */
@@ -307,9 +308,10 @@ void invalidate_muse(void)
 void on_ring_draw(lv_event_t *e)
 {
     lv_layer_t *layer = lv_event_get_layer(e);
-    /* The arc being drawn (the event target): the progress ring, or the
-     * voice ring (build #73) — both are full-circle arcs, so the same
-     * slab trick keeps either one's redraw to the ring's own pixels.
+    /* The arc being drawn (the event target): the progress ring.
+     * (The voice ring used to share this slab trick as a full-circle
+     * arc in build #73; since build #74 it is a polygon of lv_line
+     * objects, which draw normally and do not use this callback.)
      * Falls back to s_ring_obj if the target is somehow unset. */
     lv_obj_t *obj = static_cast<lv_obj_t *>(lv_event_get_target(e));
     if (!obj) {
@@ -460,37 +462,32 @@ bool MuseUi::create(
     lv_obj_add_flag(_notify_ring, LV_OBJ_FLAG_HIDDEN);
 
     /*
-     * The voice ring (build #73): Spectrum's Halo, inverted — a full
-     * circle at the screen edge that contracts INWARD as the user
-     * speaks, replacing the 14-square level meter. Halo's ring expands
-     * outward from the centre (radius = base + level * amp); this one
-     * starts at the edge and moves in (diameter = rest - level *
-     * travel). It rests just inside the progress ring's track, so it
-     * never covers the progress indicator while listening, and its
-     * background arc is transparent so only the coloured ring shows.
-     * Hidden until the user is talking; updateVoiceRing resizes it
-     * from _level_smooth every tick. Same slab draw callback as the
-     * progress ring, so resizing it every tick costs only the ring's
-     * own pixels, not a full-screen redraw.
+     * The voice ring (build #74): Spectrum's Halo, inverted AND
+     * per-band — a closed polygon (lv_line), one point per band around
+     * the circle, each point's radius = edge - level[band] * amp. Halo
+     * expands outward from a centre base; this one sits at the screen
+     * edge and dents INWARD where that frequency is loud, so the ring
+     * is visibly wavy and reactive, never a static circle. A second,
+     * thinner, dimmer line holds the peaks (Halo's peak line). An
+     * lv_arc cannot vary radius per angle, so the #73 uniform arc is
+     * gone; these lines replace it. The lines are plain lv_line
+     * objects at (0,0) with no size of their own — set_points sizes
+     * them to the points' bounding box — and the points are absolute
+     * screen coordinates, recomputed every tick in updateVoiceRing
+     * (with the display rotation baked in via rotate_point). Hidden
+     * until the user is talking. Rounded joins keep the 64-segment
+     * polygon smooth.
      */
-    _voice_ring = lv_arc_create(_root);
-    lv_obj_set_size(_voice_ring, kVoiceRingPx, kVoiceRingPx);
-    lv_obj_center(_voice_ring);
-    lv_arc_set_bg_angles(_voice_ring, 0, 360);
-    lv_arc_set_rotation(_voice_ring, 270);
-    lv_arc_set_range(_voice_ring, 0, kRingRange);
-    lv_arc_set_value(_voice_ring, kRingRange);   /* full-circle indicator */
-    lv_obj_remove_style(_voice_ring, nullptr, LV_PART_KNOB);
-    lv_obj_remove_flag(_voice_ring, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_arc_width(_voice_ring, kVoiceRingWidthPx, LV_PART_MAIN);
-    lv_obj_set_style_arc_opa(_voice_ring, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(_voice_ring, kVoiceRingWidthPx, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(_voice_ring, lv_color_hex(muse_pixel_accent(_avatar_mode)), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_rounded(_voice_ring, false, LV_PART_INDICATOR);
-    lv_obj_add_event_cb(_voice_ring, on_ring_draw,
-                        static_cast<lv_event_code_t>(LV_EVENT_DRAW_MAIN | LV_EVENT_PREPROCESS), nullptr);
-    lv_obj_add_flag(_voice_ring, LV_OBJ_FLAG_HIDDEN);
-    _voice_ring_px = -1;
+    _voice_ring_line = lv_line_create(_root);
+    lv_obj_set_style_line_width(_voice_ring_line, kSpecLineWidthPx, LV_PART_MAIN);
+    lv_obj_set_style_line_color(_voice_ring_line, lv_color_hex(muse_pixel_accent(_avatar_mode)), LV_PART_MAIN);
+    lv_obj_set_style_line_rounded(_voice_ring_line, true, LV_PART_MAIN);
+    lv_obj_add_flag(_voice_ring_line, LV_OBJ_FLAG_HIDDEN);
+    _voice_ring_peak = lv_line_create(_root);
+    lv_obj_set_style_line_width(_voice_ring_peak, kSpecPeakWidthPx, LV_PART_MAIN);
+    lv_obj_set_style_line_color(_voice_ring_peak, lv_color_hex(muse_pixel_accent(_avatar_mode)), LV_PART_MAIN);
+    lv_obj_set_style_line_rounded(_voice_ring_peak, true, LV_PART_MAIN);
+    lv_obj_add_flag(_voice_ring_peak, LV_OBJ_FLAG_HIDDEN);
     _voice_ring_visible = false;
 
     /*
@@ -498,9 +495,9 @@ bool MuseUi::create(
      * lines as low as the ring leaves them room, then Muse, whose blank
      * bottom rows tuck in behind the caption. (SDK build_screen.) The
      * 14-square level meter used to sit between the caption and the
-     * avatar; the voice ring (build #73) lives at the screen edge
-     * instead, so the avatar keeps the room the meter had — its bottom
-     * stays 18 px above the caption top.
+     * avatar; the voice ring lives at the screen edge instead, so the
+     * avatar keeps the room the meter had — its bottom stays 18 px
+     * above the caption top.
      */
     const int ring_in = kScreenPx / 2 - 10;   /* the ring's inner edge: 223 */
     const int cap_bottom = replyBottom(kCaptionWidthPx, ring_in);   /* 179 */
@@ -524,7 +521,8 @@ bool MuseUi::create(
     lv_obj_add_event_cb(_avatar, avatarTapCallback, LV_EVENT_SHORT_CLICKED, this);
     // The canvas's black corners reach the bezel; keep the ring on top.
     lv_obj_move_foreground(_ring);
-    lv_obj_move_foreground(_voice_ring);
+    lv_obj_move_foreground(_voice_ring_line);
+    lv_obj_move_foreground(_voice_ring_peak);
 
     // The state name at the top, in the mode's accent. The SDK uses
     // unscii_16; the factory LVGL has no Unscii, Montserrat 16 is the
@@ -683,7 +681,6 @@ bool MuseUi::create(
     _boot_started_us = _mode_since_us;
     _boot_until_us = _mode_since_us + (int64_t)(kBootSecs * 1e6f);
     _ring_value = -1;
-    _voice_ring_px = -1;
     _shown_accent = 0;
     _tick = lv_timer_create(tickCallback, kTickMs, this);
     // Shake -> dizzy needs the IMU while this app is visible. Ref-counted;
@@ -756,7 +753,8 @@ void MuseUi::destroyView()
         _root = nullptr;
     }
     _ring = nullptr;
-    _voice_ring = nullptr;
+    _voice_ring_line = nullptr;
+    _voice_ring_peak = nullptr;
     _notify_ring = nullptr;
     _notify_tint = nullptr;
     _notify_flash_timer = nullptr;
@@ -778,7 +776,6 @@ void MuseUi::destroyView()
     _caption = nullptr;
     _hint_label = nullptr;
     _cap_box_h = 0;
-    _voice_ring_px = -1;
     _voice_ring_visible = false;
     _shown_accent = 0;
     s_canvas = nullptr;
@@ -1473,9 +1470,16 @@ void MuseUi::applyMode()
     const uint32_t accent = muse_pixel_accent(_avatar_mode);
     lv_obj_set_style_text_color(_state_label, lv_color_hex(accent), LV_PART_MAIN);
     lv_obj_set_style_arc_color(_ring, lv_color_hex(accent), LV_PART_INDICATOR);
-    /* The voice ring takes it too (build #73). */
-    if (_voice_ring) {
-        lv_obj_set_style_arc_color(_voice_ring, lv_color_hex(accent), LV_PART_INDICATOR);
+    /* The voice ring takes it too (build #74): the main line in the
+     * accent, the peak line in the same accent dimmed halfway toward
+     * black (Halo's dim peak line). */
+    if (_voice_ring_line) {
+        lv_obj_set_style_line_color(_voice_ring_line, lv_color_hex(accent), LV_PART_MAIN);
+    }
+    if (_voice_ring_peak) {
+        lv_obj_set_style_line_color(_voice_ring_peak,
+                                    lv_color_mix(lv_color_hex(accent), lv_color_black(), 128),
+                                    LV_PART_MAIN);
     }
     _shown_accent = accent;
 }
@@ -1630,17 +1634,45 @@ void MuseUi::updateRing(float now)
     }
 }
 
+void MuseUi::setSpectrum(const float *band_db, int count)
+{
+    // Latest band levels from MuseApp's FFT (LVGL task only, called
+    // from refreshUi). _spec_db holds the targets; updateVoiceRing
+    // eases the displayed levels toward them per band.
+    if (!band_db || count <= 0) {
+        return;
+    }
+    const int n = count < kSpecBands ? count : kSpecBands;
+    memcpy(_spec_db, band_db, (size_t)n * sizeof(float));
+    for (int i = n; i < kSpecBands; i++) {
+        _spec_db[i] = -90.0f;
+    }
+}
+
 void MuseUi::updateVoiceRing()
 {
-    /* Halo inverted (build #73): a ring at the screen edge that
-     * contracts INWARD as the user speaks. Shows only while the USER
-     * is talking — a turn's Listening, or a call's Listening (the
-     * call's Listening state feeds setLevel with the mic peak, same
-     * as a turn, and refreshUi feeds the output peak while Speaking).
-     * It must NOT show while Muse is speaking its reply (Speaking
-     * mode — that's Muse's voice, not the user's) or while idle or
-     * thinking. Same _level_smooth as the old meter, so it feels
-     * identical in responsiveness. */
+    /* Per-band voice ring (build #74): Spectrum's Halo, inverted — a
+     * closed polygon whose radius follows the mic spectrum. Shows only
+     * while the USER is talking — a turn's Listening, or a call's
+     * Listening (the call's Listening state feeds the spectrum the
+     * same as a turn, and refreshUi feeds the output peak while
+     * Speaking). It must NOT show while Muse is speaking its reply
+     * (Speaking mode — that's Muse's voice, not the user's) or while
+     * idle or thinking.
+     *
+     * Each band eases toward its target with SpecAnalyzer's factors
+     * (fast attack, slow release) and a slowly falling peak, so the
+     * shape is lively but readable. Band 0 sits at the top and the
+     * bands run clockwise, mirrored on the second half like Halo, so
+     * the ring is left/right symmetric. The points are computed in
+     * home orientation and rotated with the display rotation
+     * (rotate_point, the same mapping the gear uses), so the ring
+     * follows rotation like the rest of the UI. Only set_points when
+     * the points actually changed, so a settled ring costs no redraw.
+     * The scalar _level_smooth path is untouched — the procedural
+     * avatar still reads it (pose.level) — and with no FFT data yet
+     * the bands are all -90 dB, i.e. the ring rests flat at the edge,
+     * which is the correct silence shape. */
     const bool show = _avatar_mode == MUSE_MODE_LISTENING;
     setVoiceRingVisible(show);
     if (!show) {
@@ -1648,30 +1680,82 @@ void MuseUi::updateVoiceRing()
     }
     const uint32_t accent = muse_pixel_accent(_avatar_mode);
     if (accent != _shown_accent) {
-        lv_obj_set_style_arc_color(_voice_ring, lv_color_hex(accent), LV_PART_INDICATOR);
+        if (_voice_ring_line) {
+            lv_obj_set_style_line_color(_voice_ring_line, lv_color_hex(accent), LV_PART_MAIN);
+        }
+        if (_voice_ring_peak) {
+            lv_obj_set_style_line_color(_voice_ring_peak,
+                                        lv_color_mix(lv_color_hex(accent), lv_color_black(), 128),
+                                        LV_PART_MAIN);
+        }
         _shown_accent = accent;
     }
-    /* Inward, like Halo mirrored: silence sits at the edge, loud
-     * contracts toward the avatar. Only resize when the diameter
-     * actually changes, so a steady level costs no invalidation. */
-    const int px = kVoiceRingPx - (int)lroundf(_level_smooth * kVoiceRingTravelPx);
-    if (px != _voice_ring_px) {
-        _voice_ring_px = px;
-        lv_obj_set_size(_voice_ring, px, px);
-        lv_obj_center(_voice_ring);   /* keep the centre at (233, 233) */
+    for (int i = 0; i < kSpecBands; i++) {
+        // SpecAnalyzer's mapping: dB in [-90, 0] -> [0, 1], quiet
+        // audio kept visible with a 0.8 power.
+        const float norm = fmaxf(0.0f, fminf(1.0f, (_spec_db[i] + 90.0f) / 90.0f));
+        const float target = powf(norm, 0.8f);
+        float &level = _spec_level[i];
+        level += (target - level) * ((target > level) ? 0.55f : 0.18f);
+        float &peak = _spec_peak[i];
+        if (peak < level) {
+            peak = level;
+        } else {
+            peak = fmaxf(0.0f, peak - (0.003f + peak * 0.008f));
+        }
+    }
+    const int cx = kScreenPx / 2;
+    const int cy = kScreenPx / 2;
+    const int deg = currentRotationDeg();
+    lv_point_precise_t pts[kSpecPoints + 1];
+    lv_point_precise_t peak_pts[kSpecPoints + 1];
+    for (int k = 0; k < kSpecPoints; k++) {
+        const int band = (k < kSpecBands) ? k : (2 * kSpecBands - 1 - k);
+        const float angle = k * 2.0f * (float)M_PI / kSpecPoints - (float)M_PI / 2;
+        const float c = cosf(angle);
+        const float sn = sinf(angle);
+        const int r = (int)lroundf(kSpecEdgeR - _spec_level[band] * kSpecAmpPx);
+        const int rp = (int)lroundf(kSpecEdgeR - _spec_peak[band] * kSpecAmpPx);
+        int hx = (int)lroundf(cx + c * r);
+        int hy = (int)lroundf(cy + sn * r);
+        int px = 0, py = 0;
+        rotation_helper::rotate_point(cx, cy, hx, hy, deg, px, py);
+        pts[k].x = px;
+        pts[k].y = py;
+        hx = (int)lroundf(cx + c * rp);
+        hy = (int)lroundf(cy + sn * rp);
+        rotation_helper::rotate_point(cx, cy, hx, hy, deg, px, py);
+        peak_pts[k].x = px;
+        peak_pts[k].y = py;
+    }
+    pts[kSpecPoints] = pts[0];   /* close the polygon */
+    peak_pts[kSpecPoints] = peak_pts[0];
+    if (_voice_ring_line &&
+            memcmp(pts, _spec_pts, sizeof(pts)) != 0) {
+        memcpy(_spec_pts, pts, sizeof(pts));
+        lv_line_set_points(_voice_ring_line, _spec_pts, kSpecPoints + 1);
+    }
+    if (_voice_ring_peak &&
+            memcmp(peak_pts, _spec_peak_pts, sizeof(peak_pts)) != 0) {
+        memcpy(_spec_peak_pts, peak_pts, sizeof(peak_pts));
+        lv_line_set_points(_voice_ring_peak, _spec_peak_pts, kSpecPoints + 1);
     }
 }
 
 void MuseUi::setVoiceRingVisible(bool visible)
 {
-    if (visible == _voice_ring_visible || !_voice_ring) {
+    if (visible == _voice_ring_visible || !_voice_ring_line) {
         return;
     }
     _voice_ring_visible = visible;
-    setHidden(_voice_ring, !visible);
+    setHidden(_voice_ring_line, !visible);
+    setHidden(_voice_ring_peak, !visible);
     if (!visible) {
-        /* Rest at the edge (and re-apply the colour) on the next show. */
-        _voice_ring_px = -1;
+        // Rest flat at the edge (and re-apply the colour) on the next
+        // show: zero the eased levels so the ring grows from silence
+        // instead of flashing the last turn's shape.
+        memset(_spec_level, 0, sizeof(_spec_level));
+        memset(_spec_peak, 0, sizeof(_spec_peak));
     }
 }
 
@@ -2155,7 +2239,7 @@ void MuseUi::applyDisplayRotation(int deg)
  * glyphs without moving the hit area (LVGL hit-tests the
  * untransformed coords), so the tap would miss. Instead each element
  * is rotated in a way that leaves its hit area alone:
- *  - arcs (_ring, _notify_ring, _voice_ring): lv_arc_set_rotation, a
+ *  - arcs (_ring, _notify_ring): lv_arc_set_rotation, a
  *    property, not a transform; the rings are not clickable.
  *  - labels (_state_label, _caption, _hint_label, _text_label, _avatar):
  *    a style transform around the object's own centre; labels are not
@@ -2176,11 +2260,13 @@ void MuseUi::applyDisplayRotation(int deg)
  *    its icon label child is transform-rotated. The new position is
  *    the old centre rotated around the screen centre by the display
  *    rotation (LVGL ROTATION_90 matrix: (x, y) -> (y, H-1-x)).
- *  - voice ring (_voice_ring, build #73): a full circle centred on the
- *    screen, so rotation cannot move it — only its arc rotation
- *    property is kept in step with the other rings. (It replaced the
- *    14-square level meter, whose segments used to be repositioned
- *    here; the meter is gone.)
+ *  - voice ring (build #74): a polygon whose points are recomputed
+ *    every tick in updateVoiceRing with the display rotation baked in
+ *    (rotate_point), so it follows rotation on its own — nothing to do
+ *    here. (It replaced the 14-square level meter, whose segments used
+ *    to be repositioned here, and the #73 uniform arc, whose rotation
+ *    property was kept in step with the other rings; the meter is gone
+ *    and the polygon needs no arc property.)
  * The QR canvas is not rotated (a QR code scans at any rotation). */
 void MuseUi::applyUiRotation(int deg)
 {
@@ -2194,12 +2280,9 @@ void MuseUi::applyUiRotation(int deg)
     if (_notify_ring) {
         lv_arc_set_rotation(_notify_ring, host_rot ? (270 + drawing) % 360 : 270);
     }
-    /* The voice ring (build #73) is a full circle centred on the screen,
-     * so rotation cannot move it — but its arc rotation property is kept
-     * in step with the other rings all the same. */
-    if (_voice_ring) {
-        lv_arc_set_rotation(_voice_ring, host_rot ? (270 + drawing) % 360 : 270);
-    }
+    /* The voice ring needs nothing here: its polygon points are
+     * recomputed every tick in updateVoiceRing with the display
+     * rotation baked in (build #74). */
     /* The notify tint is a full-screen square: rotation cannot move it,
      * so it needs no handling here (unlike the ring above it). */
     auto rotate_label = [rot](lv_obj_t *label) {

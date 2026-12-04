@@ -148,6 +148,11 @@ public:
     void showVolume(int volume);
     /* Loudness of the voice heard or spoken, 0 to 1 */
     void setLevel(float level);
+    /* Per-band spectrum levels for the voice ring (build #74): band dB
+     * in [-90, 0], kSpecBands entries, from MuseApp's FFT. The UI eases
+     * them per band in updateVoiceRing. */
+    static constexpr int kSpecBands = 32;   // must match MuseApp::kSpecBands
+    void setSpectrum(const float *band_db, int count);
     /* Phase progress, 0 to 1: recording length while listening, reply
      * playback while speaking. Drives the ring. */
     void setProgress(float progress);
@@ -242,14 +247,21 @@ private:
     static constexpr int kCanvasPx = 320;         // full-size avatar (64 cells x 5)
     static constexpr int kRingPx = 458;           // screen - 8
     static constexpr int kRingRange = 1000;
-    /* Voice ring (build #73): Halo inverted. Rest diameter — just inside
-     * the 458 px progress ring's track, so it never covers the progress
-     * indicator while listening. At level 1 it shrinks by
-     * kVoiceRingTravelPx (50 px of inward travel), to 340 px — still
-     * outside the 320 px avatar, so it never collapses onto the face. */
-    static constexpr int kVoiceRingPx = 440;
-    static constexpr int kVoiceRingTravelPx = 100;
-    static constexpr int kVoiceRingWidthPx = 8;
+    /* Voice ring (build #74): Spectrum's Halo, inverted AND per-band —
+     * a closed polygon, one point per band around the circle, each
+     * point's radius = edge - level[band] * amp. Loud frequencies dent
+     * the ring inward at that angle; quiet ones leave it at the edge,
+     * so the ring is visibly wavy and reactive, never a static circle.
+     * 32 bands mirrored to 64 points around the circle (Halo's layout:
+     * band k on the first half, mirrored on the second), plus a closing
+     * point. Rest radius 220 px (440 diameter, just inside the 458 px
+     * progress ring's track); max inward travel 50 px (radius 170),
+     * still outside the 320 px avatar (radius 160). */
+    static constexpr int kSpecPoints = 64;    // 2 * kSpecBands, mirrored
+    static constexpr int kSpecEdgeR = 220;    // rest radius, px
+    static constexpr int kSpecAmpPx = 50;     // max inward travel, px
+    static constexpr int kSpecLineWidthPx = 6;
+    static constexpr int kSpecPeakWidthPx = 2;
     static constexpr int kCaptionLineSpace = 2;
     static constexpr int kArtBlankRows = 3;       // the art never reaches the grid's bottom rows
     static constexpr int kStateY = 40;
@@ -319,9 +331,9 @@ private:
     static void notifyFlashCallback(lv_timer_t *timer);
     static void notifyTimerCallback(lv_timer_t *timer);
     void updateRing(float now);
-    /* Halo inverted (build #73): the voice ring at the screen edge that
-     * contracts inward with the mic level while the user is talking.
-     * Called from frameTick like the old meter was. */
+    /* Per-band voice ring (build #74): Spectrum's Halo, inverted — a
+     * polygon whose radius follows the mic spectrum while the user is
+     * talking. Called from frameTick like the old meter was. */
     void updateVoiceRing();
     /* Shake -> dizzy: poll the IMU and trigger the dizzy clip on a shake. */
     void updateShake();
@@ -353,7 +365,9 @@ private:
 
     lv_obj_t *_root = nullptr;
     lv_obj_t *_ring = nullptr;
-    lv_obj_t *_voice_ring = nullptr;   // Halo inverted (build #73): the voice ring
+    lv_obj_t *_voice_ring_line = nullptr;  // voice ring (build #74): the
+    lv_obj_t *_voice_ring_peak = nullptr;   // per-band spectrum polygon
+                                            // (main line + peak-hold line)
     lv_obj_t *_avatar = nullptr;
     lv_obj_t *_video_bg = nullptr;   // full-screen video background (bottom layer)
     lv_obj_t *_caption_scrim = nullptr;   // dark scrim behind the caption, video only
@@ -410,9 +424,18 @@ private:
 
     float _level_target = 0;
     float _level_smooth = 0;
+    /* Voice-ring spectrum (build #74): latest band dB from setSpectrum
+     * (LVGL task only), eased per-band levels + slowly falling peaks
+     * (updateVoiceRing), and the polygon points (last = first, closing
+     * the ring). updateVoiceRing only calls set_points when the points
+     * actually changed, so a settled ring costs no redraw. */
+    float _spec_db[kSpecBands] = {};
+    float _spec_level[kSpecBands] = {};
+    float _spec_peak[kSpecBands] = {};
+    lv_point_precise_t _spec_pts[kSpecPoints + 1] = {};
+    lv_point_precise_t _spec_peak_pts[kSpecPoints + 1] = {};
     float _progress = 0;
     int _ring_value = -1;
-    int _voice_ring_px = -1;   /* the voice ring's diameter now, -1 = unset */
     uint32_t _shown_accent = 0;   /* the voice ring's colour now */
     int64_t _mode_since_us = 0;
     int64_t _boot_started_us = 0;
