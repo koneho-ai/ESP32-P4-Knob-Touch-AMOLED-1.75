@@ -705,6 +705,7 @@ void MuseUi::destroyView()
     _state_label = nullptr;
     _caption = nullptr;
     _hint_label = nullptr;
+    _ui_home_captured = false;   /* re-capture on the next applyUiRotation() */
     for (int i = 0; i < kMeterSegs; i++) {
         _meter[i] = nullptr;
     }
@@ -2037,6 +2038,14 @@ void MuseUi::updateOrientation()
  *    the opposite of the display rotation (LVGL lv_refr.c: "The screen
  *    rotation direction defined by LVGL is opposite to the drawing
  *    angle"): display 90 -> drawing 270, display 270 -> drawing 90.
+ *    The transform alone does not move a label, so the off-centre ones
+ *    are also REPOSITIONED (build #61): each label's centre is rotated
+ *    around the screen centre by the display rotation, the same mapping
+ *    as the gear below. The caption scrim moves with the caption and
+ *    swaps w/h so it still covers the rotated text. The avatar is left
+ *    in place (its home offset is only ~22 px and the move animation
+ *    re-aligns it, which would fight a reposition here); the text label
+ *    is centred on the screen, so rotating its centre is a no-op.
  *  - gear (_gear): the button is tappable, so it is REPOSITIONED (no
  *    transform on the button, so its hit area moves with it) and only
  *    its icon label child is transform-rotated. The new position is
@@ -2069,6 +2078,79 @@ void MuseUi::applyUiRotation(int deg)
     rotate_label(_hint_label);
     rotate_label(_text_label);
     rotate_label(_avatar);
+    /* Build #61: reposition the off-centre labels. The glyph transform
+     * above only spins each label's glyphs around its own centre — it
+     * never moves the label. The state label sits at top-centre (233, 50),
+     * 183 px above the screen centre, so at 90 deg it stayed at the
+     * physical top edge, which the user sees on the right side. Each
+     * label's CENTRE is rotated around the screen centre by the display
+     * rotation, using the same mapping as the gear below (LVGL ROTATION_90
+     * matrix: (x, y) -> (y, H-1-x)). 0/180 restore the home position
+     * (180 is the panel flip, the host does not move anything). */
+    const int rcx = kScreenPx / 2, rcy = kScreenPx / 2;
+    if (!_ui_home_captured) {
+        /* Elements are at home: nothing has moved them before the first
+         * applyUiRotation() call. The home x is the screen centre for
+         * every label (TOP_MID / CENTER alignment); the home y is read
+         * live (label heights do not change with text). */
+        bool all = true;
+        if (_state_label) {
+            _home_state_cy = lv_obj_get_y(_state_label) + lv_obj_get_height(_state_label) / 2;
+        } else {
+            all = false;
+        }
+        if (_hint_label) {
+            _home_hint_cy = lv_obj_get_y(_hint_label) + lv_obj_get_height(_hint_label) / 2;
+        } else {
+            all = false;
+        }
+        if (_caption) {
+            _home_cap_cy = lv_obj_get_y(_caption) + lv_obj_get_height(_caption) / 2;
+        } else {
+            all = false;
+        }
+        if (_caption_scrim) {
+            _home_scrim_w = lv_obj_get_width(_caption_scrim);
+            _home_scrim_h = lv_obj_get_height(_caption_scrim);
+        } else {
+            all = false;
+        }
+        _ui_home_captured = all;
+    }
+    auto rotate_pt = [rcx, rcy](int gx, int gy, int d, int &nx, int &ny) {
+        if (d == 90) {
+            nx = rcx + (gy - rcy);
+            ny = rcy - (gx - rcx);
+        } else if (d == 270) {
+            nx = rcx - (gy - rcy);
+            ny = rcy + (gx - rcx);
+        } else {
+            nx = gx;
+            ny = gy;
+        }
+    };
+    auto place_centre = [](lv_obj_t *obj, int ncx, int ncy) {
+        if (!obj) {
+            return;
+        }
+        lv_obj_set_pos(obj, ncx - lv_obj_get_width(obj) / 2, ncy - lv_obj_get_height(obj) / 2);
+    };
+    const int hd = host_rot ? deg : 0;   /* 0/180: home (180 is the panel flip) */
+    int nx, ny;
+    rotate_pt(rcx, _home_state_cy, hd, nx, ny);
+    place_centre(_state_label, nx, ny);
+    rotate_pt(rcx, _home_hint_cy, hd, nx, ny);
+    place_centre(_hint_label, nx, ny);
+    rotate_pt(rcx, _home_cap_cy, hd, nx, ny);
+    if (_caption_scrim) {
+        if (host_rot) {
+            lv_obj_set_size(_caption_scrim, _home_scrim_h, _home_scrim_w);
+        } else {
+            lv_obj_set_size(_caption_scrim, _home_scrim_w, _home_scrim_h);
+        }
+    }
+    place_centre(_caption_scrim, nx, ny);
+    place_centre(_caption, nx, ny);
     if (_gear) {
         if (host_rot) {
             /* Reposition the button (no transform on it): rotate its
@@ -2092,6 +2174,38 @@ void MuseUi::applyUiRotation(int deg)
         lv_obj_t *icon = lv_obj_get_child(_gear, 0);
         rotate_label(icon);
     }
+}
+
+/* Restore the unrotated state (build #61). The LVGL rotation flag is
+ * global: if Muse leaves it at 90/270, every other app (launcher,
+ * MacroPad, Settings) draws unrotated while touch stays rotated, so all
+ * its targets are off. Reset the flag, the panel MADCTL, the video and
+ * the UI to home. No-op when already unrotated — the flag and the
+ * MADCTL are always set together in updateOrientation, so flag 0 means
+ * the panel and the UI are already home. Full system-wide rotation is
+ * out of scope here: each app would need the Muse treatment for 90/270
+ * since the CO5300 cannot transpose. */
+void MuseUi::resetRotation()
+{
+    lv_display_t *disp = lv_display_get_default();
+    if (!disp || lv_display_get_rotation(disp) == LV_DISPLAY_ROTATION_0) {
+        return;
+    }
+    const int current = (int)lv_display_get_rotation(disp) * 90;
+    _orient_pending = -1;   /* drop any stale candidate; resume re-debounces */
+    lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_0);
+    esp_lcd_panel_io_handle_t io = board_display_get_panel_io_handle();
+    const uint8_t madctl = madctl_for_rotation(0);   /* 0x00 */
+    if (io) {
+        esp_err_t err = esp_lcd_panel_io_tx_param(io, LCD_CMD_MADCTL, &madctl, 1);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "resetRotation: MADCTL 0x%02x failed: %s", madctl, esp_err_to_name(err));
+        }
+    }
+    _video.setRotation(0);
+    applyUiRotation(0);
+    lv_obj_invalidate(lv_screen_active());
+    ESP_LOGI(TAG, "resetRotation: %d -> 0", current);
 }
 
 int MuseUi::replyBottom(int w, int ring_in)
