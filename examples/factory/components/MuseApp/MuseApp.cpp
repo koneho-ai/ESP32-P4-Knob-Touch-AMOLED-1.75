@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
+#include <math.h>
 #include <utility>
 
 #include "audio_service.h"
@@ -17,6 +19,7 @@
 #include "cJSON.h"
 #include "esp_app_desc.h"
 #include "esp_audio_types.h"
+#include "esp_dsp.h"   // Voice-ring spectrum (build #74): ESP-DSP FFT
 #include "esp_timer.h"
 #include "identity.h"
 #include "knob_service.h"
@@ -225,6 +228,97 @@ private:
 
 } // namespace
 
+// Voice-ring spectrum (build #74): tap the mono mic stream the audio
+// tasks already mix — no second mic client. Accumulates samples into a
+// 1024-sample window and runs SpecAnalyzer's FFT pipeline (Hann window,
+// 1024-point ESP-DSP FFT, magnitude to dB, log-spaced bands with the
+// loudest bin per band) whenever a 512-sample hop completes. Called from
+// the input task (turns) and the call task (calls); only one feeds at a
+// time, and the whole feed is serialized on _spec_mutex so the publish
+// can never tear against refreshUi's copy.
+void MuseApp::feedSpectrum(const int16_t *mono, size_t frames)
+{
+    if (!mono || frames == 0) {
+        return;
+    }
+    if (!_spec_mutex) {
+        return;
+    }
+    if (xSemaphoreTake(_spec_mutex, pdMS_TO_TICKS(10)) != pdTRUE) {
+        return;
+    }
+    if (!_spec_fft_ready) {
+        if (dsps_fft2r_init_fc32(NULL, CONFIG_DSP_MAX_FFT_SIZE) != ESP_OK) {
+            xSemaphoreGive(_spec_mutex);
+            return;
+        }
+        dsps_wind_hann_f32(_spec_window, kSpecFftN);
+        _spec_fft_ready = true;
+    }
+    size_t done = 0;
+    while (done < frames) {
+        // Fill the window from where the last hop left off.
+        const size_t room = (size_t)(kSpecFftN - _spec_accum);
+        const size_t take = frames - done < room ? frames - done : room;
+        for (size_t i = 0; i < take; i++) {
+            _spec_history[_spec_accum + i] = mono[done + i] / 32768.0f;
+        }
+        _spec_accum += (int)take;
+        done += take;
+        if (_spec_accum < kSpecFftN) {
+            break;
+        }
+        // Window is full: FFT it, then slide by one hop (50% overlap).
+        dsps_mul_f32(_spec_history, _spec_window, _spec_audio, kSpecFftN, 1, 1, 1);
+        for (int i = 0; i < kSpecFftN; i++) {
+            _spec_fft[2 * i] = _spec_audio[i];
+            _spec_fft[2 * i + 1] = 0;
+        }
+        dsps_fft2r_fc32(_spec_fft, kSpecFftN);
+        dsps_bit_rev_fc32(_spec_fft, kSpecFftN);
+        constexpr int kBinCount = kSpecFftN / 2;
+        for (int i = 0; i < kBinCount; i++) {
+            const float real = _spec_fft[2 * i];
+            const float imag = _spec_fft[2 * i + 1];
+            const float magnitude = sqrtf(real * real + imag * imag);
+            _spec_mag[i] = 20 * log10f(magnitude / kBinCount + 1e-9f);
+        }
+        int lo = 1;
+        for (int i = 0; i < kSpecBands; i++) {
+            int hi = (int)lroundf(powf((float)kBinCount, (float)(i + 1) / kSpecBands));
+            hi = std::min(std::max(hi, lo + 1), kBinCount);
+            float band_db = -120.0f;
+            for (int bin = lo; bin < hi; bin++) {
+                band_db = fmaxf(band_db, _spec_mag[bin]);
+            }
+            lo = std::min(hi, kBinCount - 1);
+            _spec_band_db[i] = fmaxf(-90.0f, fminf(0.0f, band_db + 10.0f));
+        }
+        memmove(_spec_history, _spec_history + kSpecFftHop,
+                (kSpecFftN - kSpecFftHop) * sizeof(float));
+        _spec_accum -= kSpecFftHop;
+    }
+    xSemaphoreGive(_spec_mutex);
+}
+
+// Copy the latest published band levels (dB in [-90, 0]) for the UI.
+// Safe from any task; the UI eases them per band in updateVoiceRing.
+void MuseApp::copySpectrum(float *out_db, int count)
+{
+    if (!out_db || count <= 0 || !_spec_mutex) {
+        return;
+    }
+    if (xSemaphoreTake(_spec_mutex, pdMS_TO_TICKS(10)) != pdTRUE) {
+        return;
+    }
+    const int n = count < kSpecBands ? count : kSpecBands;
+    memcpy(out_db, _spec_band_db, (size_t)n * sizeof(float));
+    for (int i = n; i < count; i++) {
+        out_db[i] = -90.0f;
+    }
+    xSemaphoreGive(_spec_mutex);
+}
+
 MuseApp *MuseApp::_instance = nullptr;
 
 MuseApp *MuseApp::requestInstance(bool use_status_bar, bool use_navigation_bar)
@@ -351,6 +445,11 @@ bool MuseApp::init()
     _state_mutex = _state_mutex ? _state_mutex : xSemaphoreCreateMutex();
     if (!_state_mutex) {
         setError("Create Muse state mutex");
+        return false;
+    }
+    _spec_mutex = _spec_mutex ? _spec_mutex : xSemaphoreCreateMutex();
+    if (!_spec_mutex) {
+        setError("Create Muse spectrum mutex");
         return false;
     }
     _control_exited = _control_exited ? _control_exited : xSemaphoreCreateBinary();
@@ -591,6 +690,10 @@ bool MuseApp::deinit()
         vSemaphoreDelete(_state_mutex);
         _state_mutex = nullptr;
     }
+    if (_spec_mutex) {
+        vSemaphoreDelete(_spec_mutex);
+        _spec_mutex = nullptr;
+    }
     if (_ble_inited.load()) {
         (void)muse_ble_pairing_deinit();
         _ble_inited.store(false);
@@ -779,6 +882,13 @@ void MuseApp::refreshUi()
         _ui->setLevel(_input_pcm_peak.load() / VOICE_FULL_SCALE);
     } else if (state == State::Speaking) {
         _ui->setLevel(_output_pcm_peak.exchange(0) / VOICE_FULL_SCALE);
+    }
+    // Voice-ring spectrum (build #74): hand the latest band levels to
+    // the UI while the user is talking; the ring eases them per band.
+    if (state == State::Listening) {
+        float band_db[MuseUi::kSpecBands] = {};
+        copySpectrum(band_db, MuseUi::kSpecBands);
+        _ui->setSpectrum(band_db, MuseUi::kSpecBands);
     }
     // The ring's progress: while listening it fills over the 15 s a voice
     // note runs to (the SDK's note cap); while speaking it follows the
@@ -2717,6 +2827,11 @@ void MuseApp::callAudio()
         const bool mic = captured && !hung_up && !server_hold && live &&
                          muse_vc_gate_mic_open(&gate, now);
         _input_pcm_peak.store(mic ? peak : 0);
+        // Voice-ring spectrum (build #74): tap the mono stream while the
+        // half-duplex gate has the mic open (the user is talking).
+        if (mic) {
+            feedSpectrum(mono24, INPUT_READ_FRAMES);
+        }
         if (mic && _client) {
             uint32_t out_samples = _input_resampler_max_samples;
             if (esp_ae_rate_cvt_process(
@@ -2925,6 +3040,11 @@ void MuseApp::inputAudio()
             continue;
         }
         _input_pcm_peak.store(mixMicToMono(device_stereo, mono24, INPUT_READ_FRAMES));
+        // Voice-ring spectrum (build #74): tap the mono stream while a
+        // turn is recording. During a call the call task feeds instead.
+        if (_capture_enabled.load()) {
+            feedSpectrum(mono24, INPUT_READ_FRAMES);
+        }
         if (!_client) {
             continue;
         }

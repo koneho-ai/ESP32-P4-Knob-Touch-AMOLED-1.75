@@ -244,6 +244,39 @@ private:
     std::atomic<uint32_t> _output_pcm_peak{0};
     std::atomic<uint32_t> _played_frames{0};
     std::atomic<float> _progress{0};    // Reply progress 0..1 (control task writes, LVGL task reads)
+
+    // Voice-ring spectrum (build #74): a real per-band frequency meter
+    // like Spectrum's Halo, fed from the mic stream the audio tasks
+    // already own — NO separate mic acquisition (audio is single-owner;
+    // acquiring would steal the mic from the voice session and break
+    // calls/turns). The input task (turns) and the call task (calls)
+    // each call feedSpectrum() with the mono samples they just mixed;
+    // only one of them runs at a time (the turn tasks idle during a
+    // call), so the history is single-feeder by design. The FFT runs
+    // inline in the feeder every hop (512 new samples, ~21 ms at
+    // 24 kHz) and publishes band levels in dB; refreshUi copies them
+    // to the UI under _spec_mutex. The UI eases them per band (fast
+    // attack, slow release) and draws the ring. Mirrors SpecAnalyzer's
+    // pipeline (1024-point ESP-DSP FFT, Hann window, log-spaced bands)
+    // at 24 kHz instead of 16 kHz, with 32 bands instead of 64.
+    static constexpr int kSpecFftN = 1024;    // FFT window, ~43 ms at 24 kHz
+    static constexpr int kSpecFftHop = 512;   // New samples per FFT
+    static constexpr int kSpecBands = 32;     // Log-spaced frequency bands
+    __attribute__((aligned(16))) float _spec_history[kSpecFftN] = {};
+    __attribute__((aligned(16))) float _spec_window[kSpecFftN] = {};
+    __attribute__((aligned(16))) float _spec_fft[kSpecFftN * 2] = {};
+    __attribute__((aligned(16))) float _spec_audio[kSpecFftN] = {};
+    __attribute__((aligned(16))) float _spec_mag[kSpecFftN / 2] = {};
+    float _spec_band_db[kSpecBands] = {};   // Published band levels, dB in [-90, 0]
+    int _spec_accum = 0;                    // Samples appended since the last FFT
+    bool _spec_fft_ready = false;           // FFT tables + Hann window initialised
+    SemaphoreHandle_t _spec_mutex = nullptr;  // Guards _spec_band_db + feed state
+    // Tap the existing mic stream: accumulate mono samples and run the
+    // FFT whenever a hop is complete. Called from the audio tasks only.
+    void feedSpectrum(const int16_t *mono, size_t frames);
+    // Copy the latest band levels (dB) for the UI. Safe from any task.
+    void copySpectrum(float *out_db, int count);
+
     TickType_t _listen_started_tick = 0;   // When the current listen began (ring fills over 15 s)
     uint32_t _offline_since = 0;    // When "No network" first showed, 0 while online
     bool _wlan_offered = false;     // Settings opened by itself in this offline spell
