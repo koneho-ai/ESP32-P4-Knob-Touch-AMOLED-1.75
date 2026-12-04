@@ -329,6 +329,7 @@ private:
     lv_obj_t *_qr_canvas = nullptr;    // its QR canvas
     uint16_t *_qr_buf = nullptr;       // QR canvas buffer in PSRAM (RGB565)
     lv_obj_t *_notify_ring = nullptr;  // notify.alert ring (arc at the screen edge)
+    lv_obj_t *_notify_tint = nullptr;  // notify.alert screen tint (full-screen, urgency colour)
     lv_timer_t *_notify_flash_timer = nullptr;   // ring flash toggle, repeating
     lv_timer_t *_notify_timer = nullptr;         // notify auto-dismiss, one-shot
     std::atomic<bool> _notify_active{false};   // a notification is on screen

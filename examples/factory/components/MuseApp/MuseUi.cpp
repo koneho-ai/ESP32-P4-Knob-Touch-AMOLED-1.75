@@ -428,10 +428,13 @@ bool MuseUi::create(
                         static_cast<lv_event_code_t>(LV_EVENT_DRAW_MAIN | LV_EVENT_PREPROCESS), nullptr);
     s_ring_obj = _ring;
 
-    // The notification ring (Link notify.alert): a thicker coloured arc
-    // at the screen edge, over the progress ring. The indicator is the
-    // full circle; the background arc is transparent so only the
-    // coloured ring shows. Hidden until a notification shows it.
+    // The notification ring (Link notify.alert): a thick coloured arc
+    // at the screen edge, over the progress ring. 14 px wide so the
+    // urgency colour reads clearly at a glance (the 6 px progress ring
+    // underneath stays visibly thinner). The indicator is the full
+    // circle; the background arc is transparent so only the coloured
+    // ring shows. Hidden until a notification shows it. showNotifyLocked
+    // moves it to the foreground so it stays above the text overlay.
     _notify_ring = lv_arc_create(_root);
     lv_obj_set_size(_notify_ring, kRingPx, kRingPx);
     lv_obj_center(_notify_ring);
@@ -441,9 +444,9 @@ bool MuseUi::create(
     lv_arc_set_value(_notify_ring, kRingRange);
     lv_obj_remove_style(_notify_ring, nullptr, LV_PART_KNOB);
     lv_obj_remove_flag(_notify_ring, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_arc_width(_notify_ring, 10, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(_notify_ring, 14, LV_PART_MAIN);
     lv_obj_set_style_arc_opa(_notify_ring, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(_notify_ring, 10, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(_notify_ring, 14, LV_PART_INDICATOR);
     lv_obj_set_style_arc_color(_notify_ring, lv_color_hex(0xffffff), LV_PART_INDICATOR);
     lv_obj_set_style_arc_rounded(_notify_ring, false, LV_PART_INDICATOR);
     lv_obj_add_flag(_notify_ring, LV_OBJ_FLAG_HIDDEN);
@@ -577,6 +580,24 @@ bool MuseUi::create(
     // button does talk (hold) and calls (double tap) now, so the screen
     // shows just the avatar plus the status text.
 
+    // Notification tint (Link notify.alert): a full-screen translucent
+    // wash in the urgency colour, over the avatar/video but under the
+    // text overlay (so the notification text stays crisp — the overlay's
+    // own background is darkened in the urgency colour instead) and
+    // under the notify ring (which showNotifyLocked moves to the
+    // foreground). A full-screen square, so it needs no rotation
+    // handling in applyUiRotation. Not clickable: taps must pass
+    // through to the avatar/root exactly as they do with no tint.
+    // Hidden until a notification shows it.
+    _notify_tint = lv_obj_create(_root);
+    lv_obj_remove_style_all(_notify_tint);
+    lv_obj_set_size(_notify_tint, kScreenPx, kScreenPx);
+    lv_obj_center(_notify_tint);
+    lv_obj_set_style_bg_color(_notify_tint, lv_color_black(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(_notify_tint, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_remove_flag(_notify_tint, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(_notify_tint, LV_OBJ_FLAG_HIDDEN);
+
     // Text overlay (Link display.show_text): a full-screen black
     // container with a large centred wrapped label, over the avatar.
     // Created before the image overlay so a downloaded image stays on
@@ -692,6 +713,7 @@ void MuseUi::destroyView()
     }
     _ring = nullptr;
     _notify_ring = nullptr;
+    _notify_tint = nullptr;
     _notify_flash_timer = nullptr;
     _notify_timer = nullptr;
     _notify_active.store(false);
@@ -975,6 +997,11 @@ void MuseUi::showTextLocked(const char *text, uint32_t duration_ms)
     // behind exactly one overlay.
     imageHideLocked();
     hideTextLocked();   /* drops a previous timer */
+    // Plain text owns the defaults: a notification's urgency colours
+    // (set by showNotifyLocked after it calls this) must never leak
+    // into a later display.show_text.
+    lv_obj_set_style_bg_color(_text_overlay, lv_color_black(), LV_PART_MAIN);
+    lv_obj_set_style_text_color(_text_label, lv_color_hex(0xffffff), LV_PART_MAIN);
     lv_label_set_text(_text_label, text);
     lv_obj_remove_flag(_text_overlay, LV_OBJ_FLAG_HIDDEN);
     if (duration_ms > 0) {
@@ -1146,12 +1173,44 @@ void MuseUi::showNotifyLocked(uint32_t color, uint32_t flash_ms, const char *tex
     // A new notification replaces the previous one (its sound task is
     // stopped by the dismiss callback below).
     hideNotifyLocked();
+    // How strongly the urgency colour is used, mirroring the preset
+    // table in MuseLink.cpp (flash_ms 0 = info/normal, 300 = urgent,
+    // 150 = critical): the tint wash and the text overlay's darkened
+    // background both get stronger with urgency. The tint itself stays
+    // steady while the ring flashes — the ring is the pulse, the tint
+    // is the constant cue.
+    lv_opa_t tint_opa = LV_OPA_30;   // urgent
+    uint8_t bg_mix = 64;              // ~25% urgency colour in the overlay bg
+    if (flash_ms == 0) {              // info / normal: subtle
+        tint_opa = LV_OPA_20;
+        bg_mix = 46;                  // ~18%
+    } else if (flash_ms == 150) {     // critical: strongest
+        tint_opa = LV_OPA_50;
+        bg_mix = 89;                  // ~35%
+    }
     if (text && text[0]) {
         // No text timer: the notify timer owns dismissal.
         showTextLocked(text, 0);
+        // The text renders in the urgency colour on a background
+        // darkened with the same colour, so the whole screen reads as
+        // the urgency at a glance.
+        if (_text_overlay && _text_label) {
+            lv_obj_set_style_bg_color(
+                _text_overlay,
+                lv_color_mix(lv_color_hex(color), lv_color_black(), bg_mix), LV_PART_MAIN);
+            lv_obj_set_style_text_color(_text_label, lv_color_hex(color), LV_PART_MAIN);
+        }
+    }
+    if (_notify_tint) {
+        lv_obj_set_style_bg_color(_notify_tint, lv_color_hex(color), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(_notify_tint, tint_opa, LV_PART_MAIN);
+        lv_obj_remove_flag(_notify_tint, LV_OBJ_FLAG_HIDDEN);
     }
     lv_obj_set_style_arc_color(_notify_ring, lv_color_hex(color), LV_PART_INDICATOR);
     lv_obj_remove_flag(_notify_ring, LV_OBJ_FLAG_HIDDEN);
+    // The text overlay is created after the ring and would cover it:
+    // keep the ring on top so it stays visible while text shows.
+    lv_obj_move_foreground(_notify_ring);
     _notify_active.store(true);
     _notify_flash_on = true;
     if (flash_ms > 0) {
@@ -1187,10 +1246,22 @@ void MuseUi::hideNotifyLocked()
     if (_notify_ring) {
         lv_obj_add_flag(_notify_ring, LV_OBJ_FLAG_HIDDEN);
     }
+    if (_notify_tint) {
+        lv_obj_add_flag(_notify_tint, LV_OBJ_FLAG_HIDDEN);
+    }
     const bool was_active = _notify_active.load();
     _notify_active.store(false);
     _notify_flash_on = false;
     hideTextLocked();
+    // Restore the plain text styling: a notification's urgency colours
+    // must not leak into a later display.show_text (showTextLocked
+    // also resets on show; this covers every dismissal path).
+    if (_text_overlay) {
+        lv_obj_set_style_bg_color(_text_overlay, lv_color_black(), LV_PART_MAIN);
+    }
+    if (_text_label) {
+        lv_obj_set_style_text_color(_text_label, lv_color_hex(0xffffff), LV_PART_MAIN);
+    }
     // Stop the notification's sound task (if one is running). Clear the
     // callback first so a re-entrant hide cannot call it twice.
     if (was_active && _notify_dismiss_cb) {
@@ -1959,6 +2030,8 @@ void MuseUi::applyUiRotation(int deg)
     if (_notify_ring) {
         lv_arc_set_rotation(_notify_ring, host_rot ? (270 + drawing) % 360 : 270);
     }
+    /* The notify tint is a full-screen square: rotation cannot move it,
+     * so it needs no handling here (unlike the ring above it). */
     auto rotate_label = [rot](lv_obj_t *label) {
         if (!label) {
             return;
