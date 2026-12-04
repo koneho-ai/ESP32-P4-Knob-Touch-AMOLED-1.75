@@ -1249,10 +1249,15 @@ systems::base::Manager *muse_app_manager()
     return context ? &context->getManager() : nullptr;
 }
 
-// Installed ids are sequential from APP_ID_MIN with no gaps
-// (installApp assigns _app_free_id++), so probing stops at the first
-// uninstalled id. Capped so a surprise never loops forever.
+// Installed ids are probed from APP_ID_MIN upward, capped so a
+// surprise never loops forever. The probe is gap-tolerant: an
+// uninstalled id is skipped, not a stop — install order is not
+// guaranteed gap-free, and one gap must not hide every app above it.
 constexpr int kAppProbeMax = 64;
+
+// Logging tag for the app.open path, so a silent timer failure is
+// diagnosable from the serial log instead of returning a lying ok.
+static const char *APP_OPEN_TAG = "app_open";
 
 // Case-insensitive name match that also ignores spaces, so "btmusic"
 // and "bt music" both match the registered "BT Music".
@@ -1287,7 +1292,7 @@ systems::base::App *resolve_app_by_name(systems::base::Manager *manager, const c
          id < systems::base::App::APP_ID_MIN + kAppProbeMax; id++) {
         systems::base::App *app = manager->getInstalledApp(id);
         if (!app) {
-            break;
+            continue;
         }
         if (app_name_matches(app->getName(), name)) {
             return app;
@@ -1307,7 +1312,7 @@ void installed_app_names(systems::base::Manager *manager, char *buf, size_t buf_
          id < systems::base::App::APP_ID_MIN + kAppProbeMax; id++) {
         systems::base::App *app = manager->getInstalledApp(id);
         if (!app) {
-            break;
+            continue;
         }
         const char *name = app->getName() ? app->getName() : "";
         int n = snprintf(buf + used, buf_len - used, "%s%s", used ? ", " : "", name);
@@ -1335,7 +1340,7 @@ cJSON *app_list_command()
          id < systems::base::App::APP_ID_MIN + kAppProbeMax; id++) {
         systems::base::App *app = manager->getInstalledApp(id);
         if (!app) {
-            break;
+            continue;
         }
         cJSON *entry = cJSON_CreateObject();
         cJSON_AddNumberToObject(entry, "id", id);
@@ -1355,8 +1360,11 @@ void app_open_timer_cb(void *arg)
     (void)arg;
     int target_id = s_app_open_target_id;
     s_app_open_target_id = -1;
+    ESP_LOGI(APP_OPEN_TAG, "timer fired, target id %d", target_id);
     systems::base::Context *context = muse_system_context();
     if (!context || target_id < systems::base::App::APP_ID_MIN) {
+        ESP_LOGW(APP_OPEN_TAG, "abort: context %s, target id %d",
+                 context ? "ok" : "null", target_id);
         return;
     }
     // The manager callback runs synchronously and does LVGL work
@@ -1365,6 +1373,8 @@ void app_open_timer_cb(void *arg)
     // path re-takes the lock (pause only queues AppHidden; the Link
     // teardown runs later on the control task).
     if (!board_display_lock(-1)) {
+        ESP_LOGW(APP_OPEN_TAG, "abort: board_display_lock failed, target id %d",
+                 target_id);
         return;
     }
     systems::base::Context::AppEventData event = {
@@ -1372,7 +1382,9 @@ void app_open_timer_cb(void *arg)
         .type = systems::base::Context::AppEventType::START,
         .data = nullptr,
     };
-    context->sendAppEvent(&event);
+    bool sent = context->sendAppEvent(&event);
+    ESP_LOGI(APP_OPEN_TAG, "sendAppEvent START id %d: %s", target_id,
+             sent ? "ok" : "failed");
     board_display_unlock();
 }
 
@@ -1410,8 +1422,16 @@ cJSON *app_open_command(cJSON *params)
     if (!target) {
         char names[256];
         installed_app_names(manager, names, sizeof(names));
+        // Say what was asked for, not just what exists — the old
+        // "unknown app (<list>)" gave no clue which name failed.
+        char asked[64];
+        if (cJSON_IsString(app_param) && app_param->valuestring) {
+            snprintf(asked, sizeof(asked), "'%s'", app_param->valuestring);
+        } else {
+            snprintf(asked, sizeof(asked), "%d", app_param->valueint);
+        }
         char msg[320];
-        snprintf(msg, sizeof(msg), "unknown app (%s)", names);
+        snprintf(msg, sizeof(msg), "unknown app %s (%s)", asked, names);
         return command_error("invalid_params", msg);
     }
     const char *name = target->getName() ? target->getName() : "";
@@ -1434,7 +1454,13 @@ cJSON *app_open_command(cJSON *params)
         }
     }
     s_app_open_target_id = id;
-    esp_timer_start_once(s_app_open_timer, 500 * 1000);
+    esp_err_t err = esp_timer_start_once(s_app_open_timer, 500 * 1000);
+    if (err != ESP_OK) {
+        ESP_LOGW(APP_OPEN_TAG, "esp_timer_start_once failed (%s), target id %d",
+                 esp_err_to_name(err), id);
+        return command_error("timer_failed", "cannot schedule the app switch");
+    }
+    ESP_LOGI(APP_OPEN_TAG, "armed for id %d (%s), firing in 500 ms", id, name);
     cJSON *result = cJSON_CreateObject();
     cJSON_AddBoolToObject(result, "ok", true);
     cJSON_AddStringToObject(result, "app", name);
