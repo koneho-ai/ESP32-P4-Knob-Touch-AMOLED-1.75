@@ -381,7 +381,11 @@ bool MuseVideoAvatar::copyFrame(const uint8_t *pixels, uint16_t stride_px, uint1
         cfg.out.block_offset_x = 0;
         cfg.out.block_offset_y = 0;
         cfg.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-        cfg.rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
+        /* Build #60: rotate the frame in the PPA when the display is
+         * turned 90/270 (the CO5300 has no MADCTL MV bit, so the panel
+         * cannot transpose). The PPA angle is counter-clockwise, the
+         * same convention as the LVGL display rotation. */
+        cfg.rotation_angle = ppaAngle();
         cfg.scale_x = 1.0f;
         cfg.scale_y = 1.0f;
         cfg.mirror_x = 0;
@@ -405,9 +409,15 @@ bool MuseVideoAvatar::copyFrame(const uint8_t *pixels, uint16_t stride_px, uint1
     const int64_t t0 = esp_timer_get_time();
     const uint16_t *src = reinterpret_cast<const uint16_t *>(pixels);
     uint16_t *dst = reinterpret_cast<uint16_t *>(_frame_buf);
-    for (int y = 0; y < kOutPx; y++) {
-        memcpy(dst + (size_t)y * kOutPx, src + (size_t)y * stride_px,
-               (size_t)kOutPx * sizeof(uint16_t));
+    if (_rotation_deg == 90 || _rotation_deg == 270) {
+        /* CPU transpose fallback: 90 deg CCW for rotation 90, 90 deg CW
+         * for rotation 270 (the PPA angle convention). */
+        cpuTranspose(src, stride_px, dst, kOutPx, kOutPx, _rotation_deg == 270);
+    } else {
+        for (int y = 0; y < kOutPx; y++) {
+            memcpy(dst + (size_t)y * kOutPx, src + (size_t)y * stride_px,
+                   (size_t)kOutPx * sizeof(uint16_t));
+        }
     }
     const uint64_t dt = (uint64_t)(esp_timer_get_time() - t0);
     _stat_copy_us += dt;
@@ -452,7 +462,7 @@ bool MuseVideoAvatar::copyFrame464(const uint8_t *pixels, uint16_t stride_px, ui
         cfg.out.block_offset_x = kOff;
         cfg.out.block_offset_y = kOff;
         cfg.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-        cfg.rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
+        cfg.rotation_angle = ppaAngle();
         cfg.scale_x = 1.0f;
         cfg.scale_y = 1.0f;
         cfg.mirror_x = 0;
@@ -477,10 +487,17 @@ bool MuseVideoAvatar::copyFrame464(const uint8_t *pixels, uint16_t stride_px, ui
     const int64_t t0 = esp_timer_get_time();
     const uint16_t *src = reinterpret_cast<const uint16_t *>(pixels);
     uint16_t *dst = reinterpret_cast<uint16_t *>(_frame_buf);
-    for (int y = 0; y < kMidPx; y++) {
-        memcpy(dst + (size_t)(y + kOff) * kOutPx + kOff,
-               src + (size_t)y * stride_px,
-               (size_t)kMidPx * sizeof(uint16_t));
+    if (_rotation_deg == 90 || _rotation_deg == 270) {
+        /* Transpose the 464 block into the centred 466 region (offset
+         * kOff on each side); the 1 px border is cleared below. */
+        cpuTranspose(src, stride_px, dst + (size_t)kOff * kOutPx + kOff, kOutPx, kMidPx,
+                     _rotation_deg == 270);
+    } else {
+        for (int y = 0; y < kMidPx; y++) {
+            memcpy(dst + (size_t)(y + kOff) * kOutPx + kOff,
+                   src + (size_t)y * stride_px,
+                   (size_t)kMidPx * sizeof(uint16_t));
+        }
     }
     clearBorder();
     const uint64_t dt = (uint64_t)(esp_timer_get_time() - t0);
@@ -534,7 +551,7 @@ bool MuseVideoAvatar::upscaleFrame(const uint8_t *pixels, uint16_t stride_px, ui
         cfg.out.block_offset_x = 0;
         cfg.out.block_offset_y = 0;
         cfg.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-        cfg.rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
+        cfg.rotation_angle = ppaAngle();
         cfg.scale_x = (float)kOutPx / (float)w;
         cfg.scale_y = (float)kOutPx / (float)h;
         cfg.mirror_x = 0;
@@ -576,6 +593,27 @@ bool MuseVideoAvatar::upscaleSoftware(const uint8_t *pixels, uint16_t stride_px,
     }
     const uint16_t *src = reinterpret_cast<const uint16_t *>(pixels);
     uint16_t *dst = reinterpret_cast<uint16_t *>(_frame_buf);
+    if (_rotation_deg == 90 || _rotation_deg == 270) {
+        /* Software upscale + transpose: sample the source at the
+         * transposed output coordinate. 90 deg CCW: dst(x, y) reads
+         * src(w-1-sy, sx); 90 deg CW: dst(x, y) reads src(sy, h-1-sx). */
+        const bool cw = (_rotation_deg == 270);
+        for (int y = 0; y < kOutPx; y++) {
+            const int sy = y * h / kOutPx;
+            uint16_t *drow = dst + (size_t)y * kOutPx;
+            for (int x = 0; x < kOutPx; x++) {
+                const int sx = x * w / kOutPx;
+                /* CCW (rotation 90): dst(x, y) = src(col w-1-sy, row sx);
+                 * CW (rotation 270): dst(x, y) = src(col sy, row h-1-sx).
+                 * (Verified against the LVGL ROTATION_90 matrix, which
+                 * maps a point (x, y) to (y, H-1-x): top edge to the
+                 * left edge, i.e. counter-clockwise.) */
+                drow[x] = cw ? src[(size_t)(h - 1 - sx) * stride_px + sy]
+                             : src[(size_t)sx * stride_px + (w - 1 - sy)];
+            }
+        }
+        return true;
+    }
     for (int y = 0; y < kOutPx; y++) {
         const int sy = y * h / kOutPx;
         const uint16_t *srow = src + (size_t)sy * stride_px;
@@ -585,6 +623,23 @@ bool MuseVideoAvatar::upscaleSoftware(const uint8_t *pixels, uint16_t stride_px,
         }
     }
     return true;
+}
+
+/* Transpose a square n x n RGB565 block. cw=false: 90 deg CCW
+ * (dst(x, y) = src(col n-1-y, row x)); cw=true: 90 deg CW
+ * (dst(x, y) = src(col y, row n-1-x)). src/dst may have different
+ * strides. The sampling matches the LVGL ROTATION_90 matrix
+ * ((x, y) -> (y, H-1-x): top edge to the left edge). */
+void MuseVideoAvatar::cpuTranspose(const uint16_t *src, uint16_t src_stride_px, uint16_t *dst,
+                                   uint16_t dst_stride_px, uint16_t n, bool cw)
+{
+    for (int y = 0; y < n; y++) {
+        uint16_t *drow = dst + (size_t)y * dst_stride_px;
+        for (int x = 0; x < n; x++) {
+            drow[x] = cw ? src[(size_t)(n - 1 - x) * src_stride_px + y]
+                         : src[(size_t)x * src_stride_px + (n - 1 - y)];
+        }
+    }
 }
 
 void MuseVideoAvatar::logPerf()

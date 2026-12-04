@@ -98,6 +98,20 @@ public:
     {
         return _loops;
     }
+    /* Display rotation the video frame must be rotated by (the LVGL
+     * display rotation, 0/90/180/270). The CO5300 panel has no MADCTL MV
+     * bit, so it cannot transpose in hardware; the frame is rotated here
+     * in the PPA SRM instead (build #60). Only 90/270 need a PPA
+     * rotation: 0/180 are handled by the panel MADCTL (0x00 / MX|MY),
+     * so the PPA angle is 0 for those and the frame is copied as-is. */
+    void setRotation(int deg)
+    {
+        _rotation_deg = (deg == 90 || deg == 270) ? deg : 0;
+    }
+    int rotation() const
+    {
+        return _rotation_deg;
+    }
 
 private:
     bool initDecoder();
@@ -127,6 +141,21 @@ private:
     bool upscaleFrame(const uint8_t *pixels, uint16_t stride_px, uint16_t rows,
                       uint16_t w, uint16_t h);
     bool upscaleSoftware(const uint8_t *pixels, uint16_t stride_px, uint16_t w, uint16_t h);
+    /* PPA SRM rotation angle for the current _rotation_deg. The PPA
+     * rotates counter-clockwise, the same convention as the LVGL display
+     * rotation, so the angle is the rotation itself (0/90/270). */
+    ppa_srm_rotation_angle_t ppaAngle() const
+    {
+        switch (_rotation_deg) {
+        case 90:  return PPA_SRM_ROTATION_ANGLE_90;
+        case 270: return PPA_SRM_ROTATION_ANGLE_270;
+        default:  return PPA_SRM_ROTATION_ANGLE_0;
+        }
+    }
+    /* CPU transpose of a square RGB565 block (90 deg CCW when cw=false,
+     * 90 deg CW when cw=true), used when the PPA is unavailable. */
+    static void cpuTranspose(const uint16_t *src, uint16_t src_stride_px, uint16_t *dst,
+                             uint16_t dst_stride_px, uint16_t n, bool cw);
 
     media_file *_file = nullptr;
     media_reader *_reader = nullptr;
@@ -141,6 +170,7 @@ private:
 
     ppa_client_handle_t _ppa = nullptr;   /* PPA SRM client for the upscale */
     uint8_t *_frame_buf = nullptr;   /* kOutPx x kOutPx RGB565 in PSRAM */
+    int _rotation_deg = 0;   /* display rotation for the frame (0/90/270); 0/180 use the panel */
     lv_image_dsc_t _dsc = {};
     char _clip[32] = {};
     int64_t _next_frame_us = 0;
