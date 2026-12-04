@@ -1589,10 +1589,12 @@ void MuseUi::setCanvasPx(int px)
 /* Idle pool: gentle idle clips, played at random while the app is idle.
  * Only clips whose .avi is actually on the SD card are eligible, so the
  * pool degrades gracefully to gentle/playful until the new idle clips
- * are pushed over file.download. */
+ * are pushed over file.download. Build #63 adds 6 more idle clips so
+ * the rotation repeats less often. */
 static const char *kIdlePool[] = {
     "gentle", "playful", "idle-blink", "idle-sway", "idle-look",
-    "idle-breathe", "idle-wave",
+    "idle-breathe", "idle-wave", "idle-ear-twitch", "idle-nod",
+    "idle-stretch", "idle-head-tilt", "idle-bounce", "idle-yawn",
 };
 static constexpr int kIdlePoolCount =
     (int)(sizeof(kIdlePool) / sizeof(kIdlePool[0]));
