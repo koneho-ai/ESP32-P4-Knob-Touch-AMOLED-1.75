@@ -187,6 +187,68 @@ bool AppLauncherIcon::updateByNewData(void)
     return true;
 }
 
+bool AppLauncherIcon::applyRotation(int deg, int new_cx, int new_cy)
+{
+    ESP_UTILS_LOGD("Apply rotation(%d) to icon(%d)", deg, _info.id);
+    ESP_UTILS_CHECK_FALSE_RETURN(checkInitialized(), false, "Icon is not initialized");
+    ESP_UTILS_CHECK_NULL_RETURN(_main_obj.get(), false, "Invalid main object");
+    ESP_UTILS_CHECK_NULL_RETURN(_icon_main_obj.get(), false, "Invalid icon object");
+    ESP_UTILS_CHECK_NULL_RETURN(_icon_image_obj.get(), false, "Invalid image object");
+    ESP_UTILS_CHECK_NULL_RETURN(_name_label.get(), false, "Invalid label object");
+
+    /* Capture the image/label home centres (cell-local) once, from the
+     * flex layout, before anything is moved. The cell is 180x180 and
+     * the COLUMN flex centres both children horizontally, so the
+     * centres are the same for every icon — but each icon captures
+     * its own, so a different label height would still be exact.
+     * After the first move the positions are transposed, so never
+     * re-capture: the stored values ARE the home geometry. A fresh
+     * icon added while rotated has its flex forced by the launcher
+     * (AppLauncher::addIcon) before this runs, so its children are
+     * at home when captured here. */
+    if (!_icon_home_captured) {
+        _img_home_cx = lv_obj_get_x(_icon_main_obj.get()) + lv_obj_get_width(_icon_main_obj.get()) / 2;
+        _img_home_cy = lv_obj_get_y(_icon_main_obj.get()) + lv_obj_get_height(_icon_main_obj.get()) / 2;
+        _label_home_cx = lv_obj_get_x(_name_label.get()) + lv_obj_get_width(_name_label.get()) / 2;
+        _label_home_cy = lv_obj_get_y(_name_label.get()) + lv_obj_get_height(_name_label.get()) / 2;
+        _icon_home_captured = true;
+    }
+
+    const int cell_cx = _data.main.size.width / 2;
+    const int cell_cy = _data.main.size.height / 2;
+    const int hd = launcher_rotation::host_deg(deg);
+    /* 0/180: the COLUMN flex lays the image and label out again.
+     * 90/270: layout NONE — the flex would fight the manual
+     * placement, so the children are placed by hand below.
+     * (There is no LV_FLEX_FLOW_NONE in LVGL 9; the layout is what
+     * switches flex off, and set_flex_flow switches it back on.) */
+    if (hd == 0) {
+        lv_obj_set_flex_flow(_main_obj.get(), LV_FLEX_FLOW_COLUMN);
+    } else {
+        lv_obj_set_layout(_main_obj.get(), LV_LAYOUT_NONE);
+    }
+    /* The cell itself, at the centre the launcher computed. */
+    launcher_rotation::place_centre(_main_obj.get(), new_cx, new_cy);
+    /* The image container and the label, rotated around the cell
+     * centre. At 0/180 this is the identity (their home centres),
+     * which agrees with what the COLUMN flex will lay out. */
+    int nx = 0;
+    int ny = 0;
+    launcher_rotation::rotate_point(cell_cx, cell_cy, _img_home_cx, _img_home_cy, deg, nx, ny);
+    launcher_rotation::place_centre(_icon_main_obj.get(), nx, ny);
+    launcher_rotation::rotate_point(cell_cx, cell_cy, _label_home_cx, _label_home_cy, deg, nx, ny);
+    launcher_rotation::place_centre(_name_label.get(), nx, ny);
+    /* Glyphs upright. The image is square, so rotating its glyphs
+     * leaves its (untransformed) hit area unchanged — and the hit
+     * area moves with the repositioned container, so the tap lands
+     * on the icon. The image stays CENTER-aligned in its container,
+     * so the press zoom (112 -> 100) stays centred too. */
+    launcher_rotation::rotate_label(_icon_image_obj.get(), deg);
+    launcher_rotation::rotate_label(_name_label.get(), deg);
+
+    return true;
+}
+
 void AppLauncherIcon::onIconTouchEventCallback(lv_event_t *event)
 {
     AppLauncherIcon *icon = nullptr;

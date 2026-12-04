@@ -216,6 +216,28 @@ public:
         return getSystemContext();
     }
 
+    /**
+     * @brief Called when the system rotation service accepts a new
+     *        display rotation (0/90/180/270). The app should rotate
+     *        its own UI for the new rotation — the service already set
+     *        the LVGL flag (0 for 90/270, the rotation for 0/180) and
+     *        the panel MADCTL before calling this, and invalidates
+     *        the active screen after.
+     *
+     * @note The default implementation does nothing. Apps that draw
+     *       their own UI (Muse, MacroPad) override it; apps that do
+     *       not rotate yet keep the default and stay unrotated while
+     *       touch follows the rotation (their targets will be off
+     *       until they implement this).
+     *
+     * @param deg The new display rotation in degrees.
+     *
+     */
+    virtual void onDisplayRotationChanged(int deg)
+    {
+        (void)deg;
+    }
+
 protected:
     /**
      * @brief Called when the app starts running. This is the entry point for the app, where all UI resources should be

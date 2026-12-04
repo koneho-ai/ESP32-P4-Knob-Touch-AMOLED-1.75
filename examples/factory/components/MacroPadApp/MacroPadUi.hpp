@@ -36,6 +36,15 @@ public:
     // One-line status under the grid (last action sent, config state).
     void setFooter(const char *text);
 
+    // Rotate the UI for a display rotation (build #65, system-wide
+    // rotation): the 5x3 key grid, the USB row, the footer and the
+    // reload button are repositioned by rotating their home centres
+    // around the screen centre, and the labels / keycap photos are
+    // spun upright by the drawing angle. The tappable buttons are
+    // never transformed — they move, so their hit areas move with
+    // them. Idempotent; safe to call again after a text change. */
+    void applyRotation(int deg);
+
     // Grid geometry, for the README and tests.
     static constexpr int kKeyW = 72;
     static constexpr int kKeyH = 72; // square: the face fills the button
@@ -55,10 +64,14 @@ private:
     static void reloadEventCallback(lv_event_t *e);
 
     lv_obj_t *_root = nullptr;
+    lv_obj_t *_title = nullptr;
     lv_obj_t *_usb_dot = nullptr;
     lv_obj_t *_usb_label = nullptr;
     lv_obj_t *_footer = nullptr;
+    lv_obj_t *_reload_btn = nullptr;
+    lv_obj_t *_reload_label = nullptr;
     KeyView _keys[MacroPadConfig::kKeyCount] = {};
+    int _rotation_deg = 0;   /* last rotation applyRotation was called with */
 
     KeyCallback _key_cb = nullptr;
     ReloadCallback _reload_cb = nullptr;

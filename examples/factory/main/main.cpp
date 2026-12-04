@@ -28,6 +28,7 @@
 #include "bt_service.h"
 #include "haptic_service.h"
 #include "power_service.h"
+#include "rotation_service.h"
 #include "time_service.h"
 #include "wifi_service.h"
 
@@ -281,6 +282,16 @@ extern "C" void app_main(void)
             }
             ESP_UTILS_CHECK_FALSE_EXIT(status_bar->setWifiIconState(wifi_state), "Refresh status bar failed");
         }, 1000, phone);
+
+        /* System-wide rotation (build #65): the service owns the
+         * display rotation from here on — it polls the IMU and
+         * rotates the launcher or the active app. Non-essential, so
+         * a failure only warns (the board stays unrotated, as before
+         * build #60). Started inside the LvLockGuard block like the
+         * clock timer above — LVGL timers need the lock. */
+        if (rotation_service_start(phone) != ESP_OK) {
+            ESP_LOGW(ESP_UTILS_LOG_TAG, "Rotation service unavailable");
+        }
     }
 
     if constexpr (EXAMPLE_SHOW_MEM_INFO) {

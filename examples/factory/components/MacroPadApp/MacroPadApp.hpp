@@ -58,6 +58,9 @@ protected:
     bool deinit() override;
     bool pause() override;
     bool resume() override;
+    /* System rotation (build #65): the rotation service accepted a new
+     * display rotation — apply it to the UI. */
+    void onDisplayRotationChanged(int deg) override;
 
 private:
     // A key tap or a knob turn, resolved to its action by the sender

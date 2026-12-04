@@ -50,6 +50,26 @@ public:
     bool scrollToRightPage(void);
     bool scrollToLeftPage(void);
 
+    /* Rotate the launcher for a display rotation (build #65,
+     * system-wide rotation). Transposes the table (pages stack
+     * vertically, swipe becomes vertical), the indicator (a vertical
+     * column on the right/left edge) and every icon (repositioned by
+     * its home centre rotated around the screen centre, glyphs spun
+     * upright). The tappable icon images are never transformed, so
+     * their hit areas move with them and taps land on the icons.
+     * Idempotent: calling it twice with the same deg re-places the
+     * same positions, so updateByNewData/addIcon re-apply it after
+     * they reset the layout to home. */
+    bool applyRotation(int deg);
+
+    /* The last rotation applyRotation was called with (0 at boot).
+     * The rotation service reads this to re-apply when the launcher
+     * becomes visible while rotated. */
+    int getRotation(void) const
+    {
+        return _rotation_deg;
+    }
+
     bool checkInitialized(void) const
     {
         return (_main_obj != nullptr);
@@ -101,6 +121,7 @@ private:
     uint8_t _table_page_icon_count_max;
     int _table_page_pad_row;
     int _table_page_pad_column;
+    int _rotation_deg;
     gui::LvObjSharedPtr _main_obj;
     gui::LvObjSharedPtr _table_obj;
     gui::LvObjSharedPtr _indicator_obj;

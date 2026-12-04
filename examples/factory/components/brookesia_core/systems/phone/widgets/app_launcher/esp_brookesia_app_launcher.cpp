@@ -34,6 +34,7 @@ AppLauncher::AppLauncher(base::Context &core, const AppLauncherData &data):
     _table_page_icon_count_max(0),
     _table_page_pad_row(0),
     _table_page_pad_column(0),
+    _rotation_deg(0),
     _main_obj(nullptr),
     _table_obj(nullptr),
     _indicator_obj(nullptr)
@@ -182,6 +183,16 @@ bool AppLauncher::addIcon(uint8_t page_index, const AppLauncherIcon::Info &info)
 
     _mix_objs[page_index].page_icon_count++;
 
+    /* A new icon is laid out at home by its COLUMN flex. If the
+     * launcher is rotated, force the layout (so the capture in
+     * AppLauncherIcon::applyRotation reads the new icon's home
+     * centres) and re-apply the rotation to the whole launcher —
+     * the new icon included. */
+    if (_rotation_deg != 0) {
+        lv_obj_update_layout(mix_icon.icon->getMainObj());
+        ESP_UTILS_CHECK_FALSE_RETURN(applyRotation(_rotation_deg), false, "Re-apply rotation failed");
+    }
+
     return true;
 }
 
@@ -289,6 +300,144 @@ bool AppLauncher::scrollToLeftPage(void)
     );
 
     return scrollToPage(next_page_index);
+}
+
+bool AppLauncher::applyRotation(int deg)
+{
+    ESP_UTILS_LOGD("Apply rotation(%d)", deg);
+    ESP_UTILS_CHECK_FALSE_RETURN(checkInitialized(), false, "Not initialized");
+    ESP_UTILS_CHECK_FALSE_RETURN((deg == 0) || (deg == 90) || (deg == 180) || (deg == 270), false,
+                                 "Invalid rotation(%d)", deg);
+
+    /* All geometry below is the 466x466 home layout transposed. The
+     * screen is square, so transposing swaps w/h and the rotated
+     * layout still fills it exactly. The rotation centre is the
+     * screen centre; the table and indicator sit at the screen
+     * origin at home, so their home centres are screen centres too.
+     * 0/180 restore the home layout (180 is the panel flip, the host
+     * does not move anything). */
+    const int scr_w = _data.main.size.width;
+    const int scr_h = _data.main.size.height;
+    const int ccx = scr_w / 2;
+    const int ccy = scr_h / 2;
+    const int table_w = _data.table.size.width;
+    const int table_h = _data.table.size.height;
+    const int ind_w = _data.indicator.main_size.width;
+    const int ind_h = _data.indicator.main_size.height;
+    const int ind_bottom = _data.indicator.main_layout_bottom_offset;
+    const int icon_w = _data.icon.main.size.width;
+    const int icon_h = _data.icon.main.size.height;
+    const bool rotated = (deg == 90 || deg == 270);
+    const int app_num_hor = table_w / icon_w;
+    const int app_num_ver = table_h / icon_h;
+    ESP_UTILS_CHECK_FALSE_RETURN(app_num_hor > 0 && app_num_ver > 0, false, "Invalid app number");
+    /* Same pads as updateByNewData: the gap between icons, and the
+     * inset of the first icon in its row/column. */
+    const int pad_col = (table_w - app_num_hor * icon_w) / (app_num_hor + 1);
+    const int pad_row = (table_h - app_num_ver * icon_h) / (app_num_ver + 1);
+
+    /* Table: 466x360 ROW at home, 360x466 COLUMN when rotated — the
+     * pages stack vertically, so the swipe becomes a vertical scroll
+     * (snap_y instead of snap_x). Placed by its centre: at 90 deg it
+     * fills the left strip, at 270 deg the right strip. */
+    lv_obj_set_size(_table_obj.get(), rotated ? table_h : table_w, rotated ? table_w : table_h);
+    lv_obj_set_flex_flow(_table_obj.get(), rotated ? LV_FLEX_FLOW_COLUMN : LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(_table_obj.get(),
+                          rotated ? LV_FLEX_ALIGN_START : LV_FLEX_ALIGN_CENTER,
+                          rotated ? LV_FLEX_ALIGN_START : LV_FLEX_ALIGN_CENTER,
+                          rotated ? LV_FLEX_ALIGN_START : LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_scroll_snap_x(_table_obj.get(), rotated ? LV_SCROLL_SNAP_NONE : LV_SCROLL_SNAP_CENTER);
+    lv_obj_set_scroll_snap_y(_table_obj.get(), rotated ? LV_SCROLL_SNAP_CENTER : LV_SCROLL_SNAP_NONE);
+    int nx = 0;
+    int ny = 0;
+    launcher_rotation::rotate_point(ccx, ccy, ccx, table_h / 2, deg, nx, ny);
+    launcher_rotation::place_centre(_table_obj.get(), nx, ny);
+    /* The table's top-left in the transposed layout. The icons below
+     * are placed page-local, so their rotated screen centre must be
+     * offset by it: at 90 deg the table sits at (0,0) and the offset
+     * is a no-op, but at 270 deg it sits at (106,0) — without the
+     * offset two icons would land at screen x=482 (off-screen) and
+     * the other two in the wrong column. */
+    const int table_x0 = nx - (rotated ? table_h : table_w) / 2;
+    const int table_y0 = ny - (rotated ? table_w : table_h) / 2;
+
+    /* Indicator: 466x80 ROW at the bottom at home, 80x466 COLUMN on
+     * the right edge (90 deg) or the left edge (270 deg). The gap
+     * between spots runs along the column now, so pad_row takes the
+     * pad_column value. */
+    lv_obj_set_size(_indicator_obj.get(), rotated ? ind_h : ind_w, rotated ? ind_w : ind_h);
+    lv_obj_set_flex_flow(_indicator_obj.get(), rotated ? LV_FLEX_FLOW_COLUMN : LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(_indicator_obj.get(), rotated ? 0 : _data.indicator.main_layout_column_pad, 0);
+    lv_obj_set_style_pad_row(_indicator_obj.get(), rotated ? _data.indicator.main_layout_column_pad : 0, 0);
+    launcher_rotation::rotate_point(ccx, ccy, ccx, scr_h - ind_bottom - ind_h / 2, deg, nx, ny);
+    launcher_rotation::place_centre(_indicator_obj.get(), nx, ny);
+
+    /* Pages: 466x360 ROW_WRAP at home, 360x466 when rotated, with
+     * the icons placed by hand (layout NONE — the flex would fight
+     * the manual placement; there is no LV_FLEX_FLOW_NONE in LVGL 9).
+     * The page fills its page_main either way. */
+    for (size_t i = 0; i < _mix_objs.size(); i++) {
+        lv_obj_set_size(_mix_objs[i].page_main_obj.get(), rotated ? table_h : table_w,
+                        rotated ? table_w : table_h);
+        lv_obj_set_size(_mix_objs[i].page_obj.get(), rotated ? table_h : table_w, rotated ? table_w : table_h);
+        if (rotated) {
+            lv_obj_set_layout(_mix_objs[i].page_obj.get(), LV_LAYOUT_NONE);
+        } else {
+            lv_obj_set_flex_flow(_mix_objs[i].page_obj.get(), LV_FLEX_FLOW_ROW_WRAP);
+        }
+    }
+
+    /* Flush the layout before placing the icons: the icons' cells
+     * are laid out at home by their COLUMN flex, so the capture in
+     * AppLauncherIcon::applyRotation reads their home centres, and
+     * the pages are at their transposed positions before the scroll
+     * below. */
+    lv_obj_update_layout(_table_obj.get());
+
+    /* Icons: each cell's home centre comes from its ordinal in the
+     * page (its child index in page_obj — insertion order, which is
+     * the flex order at home) and the flex pads. Rotate it around
+     * the screen centre, then offset by the table's top-left to get
+     * the page-local centre. For other pages the scroll translates
+     * the whole page, so the page-local transposed position is
+     * correct when that page scrolls into view. */
+    for (auto &id_icon : _id_mix_icon_map) {
+        AppLauncherIcon *icon = id_icon.second.icon.get();
+        if (!icon || !icon->checkInitialized()) {
+            continue;
+        }
+        lv_obj_t *cell = icon->getMainObj();
+        if (!cell) {
+            continue;
+        }
+        const int ordinal = lv_obj_get_index(cell);
+        const int col = ordinal % app_num_hor;
+        const int row = ordinal / app_num_hor;
+        const int home_cx = pad_col + col * (icon_w + pad_col) + icon_w / 2;
+        const int home_cy = pad_row + row * (icon_h + pad_row) + icon_h / 2;
+        launcher_rotation::rotate_point(ccx, ccy, home_cx, home_cy, deg, nx, ny);
+        /* Page-local: the rotated centre is in screen coordinates,
+         * and the page sits at the table's top-left (table_x0,
+         * table_y0) — see the comment above. */
+        ESP_UTILS_CHECK_FALSE_RETURN(icon->applyRotation(deg, nx - table_x0, ny - table_y0), false,
+                                     "Apply icon rotation failed");
+    }
+
+    /* The scroll offset does not survive the transpose: at home the
+     * table is scrolled horizontally to the current page, transposed
+     * the pages stack vertically. Re-scroll to the current page so
+     * the same page stays in front. (scrollToPage would early-return
+     * — the page index did not change — so scroll directly.) */
+    if (_table_current_page_index >= 0 && _table_current_page_index < (int)_mix_objs.size()) {
+        lv_obj_add_flag(_table_obj.get(), LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_scroll_to_view_recursive(_mix_objs[_table_current_page_index].page_obj.get(), LV_ANIM_OFF);
+        lv_obj_clear_flag(_table_obj.get(), LV_OBJ_FLAG_SCROLLABLE);
+    }
+
+    _rotation_deg = deg;
+    ESP_UTILS_CHECK_FALSE_RETURN(updateActiveSpot(), false, "Update active spot failed");
+
+    return true;
 }
 
 bool AppLauncher::checkVisible(void) const
@@ -498,8 +647,16 @@ bool AppLauncher::updateActiveSpot(void)
     for (size_t i = 0; i < _mix_objs.size(); i++) {
         if ((int)i == _table_current_page_index) {
             lv_obj_add_state(_mix_objs[i].spot_obj.get(), ESP_BROOKESIA_APP_LAUNCHER_SPOT_ACTIVE_STATE);
-            lv_obj_set_size(_mix_objs[i].spot_obj.get(), _data.indicator.spot_active_size.width,
-                            _data.indicator.spot_active_size.height);
+            /* Transposed (90/270): the indicator is a vertical column,
+             * so the active pill runs vertically — swap w/h. The
+             * inactive spot is square, so it needs no swap. */
+            if (_rotation_deg == 90 || _rotation_deg == 270) {
+                lv_obj_set_size(_mix_objs[i].spot_obj.get(), _data.indicator.spot_active_size.height,
+                                _data.indicator.spot_active_size.width);
+            } else {
+                lv_obj_set_size(_mix_objs[i].spot_obj.get(), _data.indicator.spot_active_size.width,
+                                _data.indicator.spot_active_size.height);
+            }
         } else {
             lv_obj_clear_state(_mix_objs[i].spot_obj.get(), ESP_BROOKESIA_APP_LAUNCHER_SPOT_ACTIVE_STATE);
             lv_obj_set_size(_mix_objs[i].spot_obj.get(), _data.indicator.spot_inactive_size.width,
@@ -622,6 +779,13 @@ bool AppLauncher::updateByNewData(void)
         }
 next:
         ESP_UTILS_CHECK_FALSE_RETURN(id_icon.second.icon->updateByNewData(), false, "Update icon style failed");
+    }
+
+    /* A data update resets sizes/pads (and icon geometry) to home;
+     * re-apply the rotation so a rotated launcher stays rotated.
+     * applyRotation is idempotent, so this is a no-op at 0 deg. */
+    if (_rotation_deg != 0) {
+        ESP_UTILS_CHECK_FALSE_RETURN(applyRotation(_rotation_deg), false, "Re-apply rotation failed");
     }
 
     return true;

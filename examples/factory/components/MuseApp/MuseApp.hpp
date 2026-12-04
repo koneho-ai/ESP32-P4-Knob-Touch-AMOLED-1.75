@@ -81,6 +81,9 @@ protected:
     bool deinit() override;
     bool pause() override;
     bool resume() override;
+    /* System rotation (build #65): the rotation service accepted a new
+     * display rotation — apply it to the video and the UI. */
+    void onDisplayRotationChanged(int deg) override;
 
 private:
     enum class State : uint8_t {

@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "haptic_service.h"
 #include "knob_service.h"
+#include "rotation_service.h"  /* rotation_service_get_rotation */
 #include "usb_service.h"
 #include "MacroPadHid.hpp"
 #include "MacroPadIcons.hpp"
@@ -144,6 +145,12 @@ bool MacroPadApp::run()
 {
     createUi();
     loadConfigAndApply();
+    if (_ui) {
+        /* The board may already be rotated — the rotation service owns
+         * the rotation now (build #65), so match the UI to it on entry
+         * instead of assuming 0 deg. */
+        _ui->applyRotation(rotation_service_get_rotation());
+    }
     _visible.store(true);
     knob_service_attach(knobCallback, this);
     if (usb_service_start_hid() != ESP_OK) {
@@ -192,12 +199,28 @@ bool MacroPadApp::resume()
         createUi();
     }
     loadConfigAndApply();
+    if (_ui) {
+        /* The rotation may have changed while paused (the service
+         * dispatches to whoever is in front) — match the UI to the
+         * current rotation on entry. */
+        _ui->applyRotation(rotation_service_get_rotation());
+    }
     _visible.store(true);
     knob_service_attach(knobCallback, this);
     if (_ui_timer) {
         lv_timer_resume(_ui_timer);
     }
     return true;
+}
+
+void MacroPadApp::onDisplayRotationChanged(int deg)
+{
+    /* The service already set the LVGL flag and the panel MADCTL and
+     * invalidates the screen after dispatching — this only rotates
+     * the UI. */
+    if (_ui) {
+        _ui->applyRotation(deg);
+    }
 }
 
 void MacroPadApp::createUi()

@@ -21,6 +21,7 @@
 #include "identity.h"
 #include "knob_service.h"
 #include "pwr_button_service.h"
+#include "rotation_service.h"  /* rotation_service_get_rotation, for run/resume */
 #include "muse_ble_pairing.h"
 #include "muse_credentials.h"
 #include "muse_provisioning.h"
@@ -262,6 +263,12 @@ bool MuseApp::run()
 {
     _offline_since = 0;
     createUi();
+    if (_ui) {
+        /* The board may already be rotated — the rotation service owns
+         * the rotation now (build #65), so match the UI to it on entry
+         * instead of assuming 0 deg. */
+        _ui->applyDisplayRotation(rotation_service_get_rotation());
+    }
     _visible.store(true);
     knob_service_attach(knobCallback, this);
     pwr_button_service_attach(pwrButtonCallback, this);
@@ -287,9 +294,6 @@ bool MuseApp::back()
     _visible.store(false);
     knob_service_detach(knobCallback, this);
     pwr_button_service_detach(pwrButtonCallback, this);
-    if (_ui) {
-        _ui->resetRotation();   /* leave the display unrotated for the next app */
-    }
     postAppHidden();
     return notifyCoreClosed();
 }
@@ -299,9 +303,6 @@ bool MuseApp::close()
     _visible.store(false);
     knob_service_detach(knobCallback, this);
     pwr_button_service_detach(pwrButtonCallback, this);
-    if (_ui) {
-        _ui->resetRotation();   /* leave the display unrotated for the next app */
-    }
     postAppHidden();
     destroyUi();
     return true;
@@ -602,9 +603,6 @@ bool MuseApp::pause()
     _visible.store(false);
     knob_service_detach(knobCallback, this);
     pwr_button_service_detach(pwrButtonCallback, this);
-    if (_ui) {
-        _ui->resetRotation();   /* leave the display unrotated for the next app */
-    }
     postAppHidden();
     if (_ui_timer) {
         lv_timer_pause(_ui_timer);
@@ -616,6 +614,12 @@ bool MuseApp::resume()
 {
     if (!_page_root) {
         createUi();
+    }
+    if (_ui) {
+        /* The rotation may have changed while paused (the service
+         * dispatches to whoever is in front) — match the UI to the
+         * current rotation on entry. */
+        _ui->applyDisplayRotation(rotation_service_get_rotation());
     }
     _visible.store(true);
     _offline_since = 0;
@@ -629,6 +633,17 @@ bool MuseApp::resume()
     event.type = ControlEventType::AppVisible;
     postControlEvent(event);
     return true;
+}
+
+void MuseApp::onDisplayRotationChanged(int deg)
+{
+    /* The service already set the LVGL flag and the panel MADCTL and
+     * invalidates the screen after dispatching — this only rotates
+     * the video and the UI (what updateOrientation did for Muse
+     * until build #65). */
+    if (_ui) {
+        _ui->applyDisplayRotation(deg);
+    }
 }
 
 void MuseApp::createUi()
