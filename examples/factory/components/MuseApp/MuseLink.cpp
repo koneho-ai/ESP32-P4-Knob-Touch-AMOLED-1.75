@@ -1210,8 +1210,9 @@ cJSON *avatar_emote_command(cJSON *params)
                              "dizzy, drowsy, excited, gentle, happy, idle-blink, "
                              "idle-breathe, idle-look, idle-sway, idle-wave, "
                              "laughing, listening, playful, proud, sad, shy, "
-                             "sleepy, speaking, surprised, thinking, tickle, "
-                             "waking, working)");
+                             "sleepy, speaking, spin-calm, spin-dizzy, "
+                             "spin-excited, spin-gentle, spin-joy, spin-sleepy, "
+                             "surprised, thinking, tickle, waking, working)");
     }
     cJSON *result = cJSON_CreateObject();
     cJSON_AddBoolToObject(result, "ok", true);

@@ -1683,16 +1683,38 @@ static const char *kIdlePool[] = {
 static constexpr int kIdlePoolCount =
     (int)(sizeof(kIdlePool) / sizeof(kIdlePool[0]));
 
-/* All avatar clips on the card (avatar.emote accepts any of these). */
+/* All avatar clips on the card (avatar.emote accepts any of these).
+ * Build #70 adds the six knob spin clips (spin-joy, spin-dizzy,
+ * spin-excited, spin-calm, spin-sleepy, spin-gentle). */
 static const char *kEmoteMoods[] = {
     "calm", "confused", "curious", "determined", "dizzy", "drowsy",
     "excited", "gentle", "happy", "idle-blink", "idle-breathe",
     "idle-look", "idle-sway", "idle-wave", "laughing", "listening",
     "playful", "proud", "sad", "shy", "sleepy", "speaking",
-    "surprised", "thinking", "tickle", "waking", "working",
+    "spin-calm", "spin-dizzy", "spin-excited", "spin-gentle",
+    "spin-joy", "spin-sleepy", "surprised", "thinking", "tickle",
+    "waking", "working",
 };
 static constexpr int kEmoteMoodCount =
     (int)(sizeof(kEmoteMoods) / sizeof(kEmoteMoods[0]));
+
+/* Knob spin emotes (build #70): turning the knob plays a random
+ * wheel-spinning clip — three per direction, picked at random.
+ * Same 6 s structure as the other clips (5 s emote + 1 s return/fade
+ * to neutral) and the same one-loop tap reaction as avatar.emote.
+ * Only clips whose .avi is on the SD card are eligible, so this
+ * degrades to nothing until the spin clips land OTA. */
+static constexpr int kKnobPoolCount = 3;   /* entries per direction pool */
+static const char *kKnobUpPool[kKnobPoolCount] = {
+    "spin-joy", "spin-dizzy", "spin-excited",
+};
+static const char *kKnobDownPool[kKnobPoolCount] = {
+    "spin-calm", "spin-sleepy", "spin-gentle",
+};
+/* Fast spinning re-arms at most once a second: a new knob emote is
+ * only armed when the current one has finished, or this long has
+ * passed since the last knob emote was armed. */
+static constexpr int64_t kKnobEmoteMinGapUs = 1000000;
 
 static bool idleClipExists(const char *clip)
 {
@@ -1729,12 +1751,93 @@ bool MuseUi::playEmote(const char *mood)
     if (!board_display_lock(-1)) {
         return false;
     }
-    strncpy(_tap_clip, mood, sizeof(_tap_clip) - 1);
+    armTapClipLocked(mood);
+    board_display_unlock();
+    return true;
+}
+
+/* Arm the one-loop tap reaction with a clip. Caller must hold the
+ * display lock. Shared by playEmote and playKnobEmote. */
+void MuseUi::armTapClipLocked(const char *clip)
+{
+    strncpy(_tap_clip, clip, sizeof(_tap_clip) - 1);
     _tap_clip[sizeof(_tap_clip) - 1] = '\0';
     /* One full loop of the picked clip: armed here, the loop window is
      * set when the clip actually starts playing (updateVideoAvatar). */
     _tap_armed = true;
     _tap_until_loop = 0;
+}
+
+/* Is a tap emote (spin or avatar.emote) still playing? Mirrors the
+ * tap branch of videoClipForMode: armed-but-not-started counts as
+ * active, as does a clip inside its one-loop window. Caller must hold
+ * the display lock. */
+bool MuseUi::knobEmoteActiveLocked() const
+{
+    if (_tap_clip[0] == '\0' || _in_call) {
+        return false;
+    }
+    if (_tap_armed) {
+        return true;
+    }
+    return strcmp(_video.clip(), _tap_clip) == 0 &&
+           _video.loops() < _tap_until_loop;
+}
+
+/* Knob spin emote (build #70): arm a random clip from the turning
+ * direction's pool for one full loop, then fall back to the idle pool
+ * in Ready — the same one-loop tap reaction avatar.emote uses.
+ * Throttled: fast spinning cycles through emotes instead of re-arming
+ * on every detent batch — a new emote is only armed when the current
+ * one has finished, or a second has passed since the last knob emote
+ * was armed. Returns false when nothing was armed (throttled, or no
+ * clip from that pool is on the SD card yet — the spin clips may not
+ * have landed OTA). Safe from any task: it takes the display lock
+ * before touching the tap-clip state (the lock is recursive, so
+ * calling it from the knob task — which already holds the LVGL lock —
+ * is a plain re-take). */
+bool MuseUi::playKnobEmote(bool up)
+{
+    if (!board_display_lock(-1)) {
+        return false;
+    }
+    const int64_t now_us = esp_timer_get_time();
+    if (_knob_emote_at_us != 0 &&
+            now_us - _knob_emote_at_us < kKnobEmoteMinGapUs &&
+            knobEmoteActiveLocked()) {
+        board_display_unlock();
+        return false;
+    }
+    const char *const *pool = up ? kKnobUpPool : kKnobDownPool;
+    /* Never repeat the clip currently playing (or just played — the
+     * tap clip is never cleared, so it always names the last emote
+     * armed), and only clips whose .avi is on the card. When that
+     * leaves nothing — e.g. only one spin clip has landed OTA so far —
+     * fall back to the last clip itself so spinning still emotes. */
+    const char *eligible[kKnobPoolCount];
+    int n = 0;
+    for (int i = 0; i < kKnobPoolCount; i++) {
+        if (strcmp(pool[i], _tap_clip) == 0) {
+            continue;
+        }
+        if (idleClipExists(pool[i])) {
+            eligible[n++] = pool[i];
+        }
+    }
+    if (n == 0) {
+        for (int i = 0; i < kKnobPoolCount; i++) {
+            if (strcmp(pool[i], _tap_clip) == 0 && idleClipExists(pool[i])) {
+                eligible[n++] = pool[i];
+            }
+        }
+    }
+    if (n == 0) {
+        board_display_unlock();
+        return false;
+    }
+    const char *pick = eligible[esp_random() % (uint32_t)n];
+    armTapClipLocked(pick);
+    _knob_emote_at_us = now_us;
     board_display_unlock();
     return true;
 }
