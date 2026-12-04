@@ -1891,32 +1891,36 @@ void MuseUi::updateShake()
  * registers ROTATE_0) and its MIPI flush path reads only that config-time
  * value and does no software rotation, so the flag alone leaves the pixels
  * exactly where they were — the #54/#57 symptom. The CO5300 MIPI driver
- * implements neither mirror nor swap_xy, so this sends MADCTL (0x36)
+ * implements neither mirror nor swap_xy, so build #58 sent MADCTL (0x36)
  * directly over the panel IO, the same channel
- * board_display_brightness_set() already uses at runtime for 0x51. The
- * panel then re-maps the incoming DSI stream, which turns the whole
- * screen including the video (it writes raw framebuffers, bypassing LVGL).
+ * board_display_brightness_set() already uses at runtime for 0x51.
+ * Build #60: that MADCTL route is WRONG for 90/270 — the CO5300 has no
+ * MV bit (datasheet 7.5.29: MADCTL is MY MX - - RGB - - -; the SPI
+ * driver confirms swap_xy/mirror_y are unsupported, and Waveshare's
+ * docs state setRotation() "does not transpose pixels for a 90 or 270
+ * degree rotation"), so 0xA0/0x60 set the undefined D5 bit and the image
+ * lands off-centre (at 90 deg clockwise the ring is barely visible in
+ * the top/right corner). 90/270 now send MADCTL 0x00 (panel stays
+ * native) and the transpose is done on the host: the video frame is
+ * rotated in the PPA (MuseVideoAvatar::setRotation) and the UI is
+ * rotated per element below. 0/180 keep the panel flip (0x00 / 0xC0),
+ * which uses only real MADCTL bits and works.
  */
-/* MADCTL (0x36) value that displays a logical framebuffer pixel (x, y) at
- * the physical panel position LVGL's rotation flag expects. LVGL's
- * lv_display_rotate_point() maps a physical touch to logical coordinates;
- * the panel must show logical (x, y) at the inverse of that map, or touch
- * lands mirrored relative to the picture:
- *   LVGL 0   -> physical (x, y)         MADCTL 0x00
- *   LVGL 90  -> physical (y, H-1-x)     MADCTL MV|MY = 0xA0
- *   LVGL 180 -> physical (W-1-x, H-1-y) MADCTL MX|MY = 0xC0
- *   LVGL 270 -> physical (W-1-y, x)     MADCTL MV|MX = 0x60
- * Base is 0x00: the board config uses RGB element order, so the BGR bit is
- * clear, and no other MADCTL bits are set at init. Derived from the DCS
- * bit meanings (MY = row order, MX = column order, MV = row/column
- * exchange) and checked against lv_display_rotate_point() /
- * lv_display_rotate_area(). */
+/* MADCTL (0x36) value for a rotation. Build #60: the CO5300 has NO MV
+ * bit (datasheet 7.5.29: the parameter is MY MX - - RGB - - -; the SPI
+ * driver confirms swap_xy/mirror_y are unsupported, and Waveshare's docs
+ * state setRotation() "does not transpose pixels for a 90 or 270 degree
+ * rotation"). Build #58 sent MV|MY (0xA0) / MV|MX (0x60) for 90/270,
+ * which sets the undefined D5 bit and misplaces the image — at 90 deg
+ * clockwise the graphics land in the top/right corner instead of the
+ * centre. So 90/270 use NO panel rotation at all (0x00): the transpose
+ * is done on the host (video in the PPA, UI in LVGL — see
+ * applyUiRotation and MuseVideoAvatar::setRotation). 0/180 keep the
+ * panel flip, which works: 0x00 and MX|MY (0xC0) use only real bits. */
 static uint8_t madctl_for_rotation(int rotation_deg)
 {
     switch (rotation_deg) {
-    case 90:  return LCD_CMD_MV_BIT | LCD_CMD_MY_BIT;
     case 180: return LCD_CMD_MX_BIT | LCD_CMD_MY_BIT;
-    case 270: return LCD_CMD_MV_BIT | LCD_CMD_MX_BIT;
     default:  return 0;
     }
 }
@@ -1983,13 +1987,16 @@ void MuseUi::updateOrientation()
     _orient_pending = -1;
     /* Keep the LVGL call: it is what rotates touch (indev_pointer_proc
      * calls lv_display_rotate_point with this flag). It does not move any
-     * pixels on this panel — the MADCTL write below does that. */
+     * pixels on this panel — the MADCTL write and the host rotation below
+     * do that. */
     lv_display_set_rotation(disp, (lv_display_rotation_t)(quant / 90));
     /* Panel-level rotation, only when the target actually changes (this
      * block runs once per accepted rotation, after the 400 ms hold).
      * The CO5300 MIPI driver has no mirror/swap_xy ops, so MADCTL goes
      * straight over the panel IO. A DCS command mid-stream is the same
-     * mechanism the brightness command already uses at runtime. */
+     * mechanism the brightness command already uses at runtime.
+     * Build #60: 90/270 send 0x00 (no MV — the panel cannot transpose);
+     * the transpose is done on the host. 0/180 keep the panel flip. */
     esp_lcd_panel_io_handle_t io = board_display_get_panel_io_handle();
     const uint8_t madctl = madctl_for_rotation(quant);
     if (io) {
@@ -2000,10 +2007,91 @@ void MuseUi::updateOrientation()
     } else {
         ESP_LOGW(TAG, "auto-rotate: no panel IO handle; LVGL rotation only");
     }
+    /* Host-side transpose for 90/270 (build #60). The video frame is
+     * rotated in the PPA (MuseVideoAvatar::setRotation), so it stays at
+     * 24 fps with no CPU copy; the UI is rotated per element below.
+     * 0/180 need no host rotation: the panel flip does it. */
+    _video.setRotation(quant);
+    applyUiRotation(quant);
     /* Force a full redraw with the new rotation: the DSI panel must
      * re-render, not just keep showing the old framebuffer. */
     lv_obj_invalidate(lv_screen_active());
     ESP_LOGI(TAG, "auto-rotate: %d -> %d (ax %.2f ay %.2f) MADCTL 0x%02x", current, quant, ax, ay, madctl);
+}
+
+/* Rotate the UI for a display rotation (build #60). The panel cannot
+ * transpose, so 90/270 are done here on the host; 0/180 are the panel
+ * flip and need no software rotation.
+ *
+ * The LVGL display rotation flag stays set (it rotates touch), so the
+ * rendering rotation must NOT use a transform on a tappable ancestor —
+ * that would double-rotate touch (the flag already maps the physical
+ * tap to the widget's logical position, and the transform's inverse
+ * would move it away again). Instead each element is rotated in a way
+ * that leaves its hit area alone:
+ *  - arcs (_ring, _notify_ring): lv_arc_set_rotation, a property, not
+ *    a transform; the rings are not clickable.
+ *  - labels (_state_label, _caption, _hint_label, _text_label, _avatar):
+ *    a style transform around the object's own centre; labels are not
+ *    tappable, so their hit area does not matter. The drawing angle is
+ *    the opposite of the display rotation (LVGL lv_refr.c: "The screen
+ *    rotation direction defined by LVGL is opposite to the drawing
+ *    angle"): display 90 -> drawing 270, display 270 -> drawing 90.
+ *  - gear (_gear): the button is tappable, so it is REPOSITIONED (no
+ *    transform on the button, so its hit area moves with it) and only
+ *    its icon label child is transform-rotated. The new position is
+ *    the old centre rotated around the screen centre by the display
+ *    rotation (LVGL ROTATION_90 matrix: (x, y) -> (y, H-1-x)).
+ * The meter segments are not rotated (transient, listening only).
+ * The QR canvas is not rotated (a QR code scans at any rotation). */
+void MuseUi::applyUiRotation(int deg)
+{
+    const int drawing = (360 - deg) % 360;   /* drawing angle, degrees */
+    const int32_t drawing_tenth = drawing * 10;
+    const bool host_rot = (deg == 90 || deg == 270);
+    const int32_t rot = host_rot ? drawing_tenth : 0;
+    if (_ring) {
+        lv_arc_set_rotation(_ring, host_rot ? (270 + drawing) % 360 : 270);
+    }
+    if (_notify_ring) {
+        lv_arc_set_rotation(_notify_ring, host_rot ? (270 + drawing) % 360 : 270);
+    }
+    auto rotate_label = [rot](lv_obj_t *label) {
+        if (!label) {
+            return;
+        }
+        lv_obj_set_style_transform_pivot_x(label, lv_pct(50), LV_PART_MAIN);
+        lv_obj_set_style_transform_pivot_y(label, lv_pct(50), LV_PART_MAIN);
+        lv_obj_set_style_transform_rotation(label, rot, LV_PART_MAIN);
+    };
+    rotate_label(_state_label);
+    rotate_label(_caption);
+    rotate_label(_hint_label);
+    rotate_label(_text_label);
+    rotate_label(_avatar);
+    if (_gear) {
+        if (host_rot) {
+            /* Reposition the button (no transform on it): rotate its
+             * centre around the screen centre by the display rotation. */
+            const int cx = kScreenPx / 2, cy = kScreenPx / 2;
+            const int gx = kGearX + kGearPx / 2, gy = kGearY + kGearPx / 2;
+            int nx, ny;
+            if (deg == 90) {
+                nx = cx + (gy - cy);
+                ny = cy - (gx - cx);
+            } else {  /* 270 */
+                nx = cx - (gy - cy);
+                ny = cy + (gx - cx);
+            }
+            lv_obj_set_pos(_gear, nx - kGearPx / 2, ny - kGearPx / 2);
+        } else {
+            lv_obj_set_pos(_gear, kGearX, kGearY);
+        }
+        /* Rotate only the icon label child (visual only; the button's
+         * hit area is unaffected). */
+        lv_obj_t *icon = lv_obj_get_child(_gear, 0);
+        rotate_label(icon);
+    }
 }
 
 int MuseUi::replyBottom(int w, int ring_in)

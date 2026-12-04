@@ -270,6 +270,10 @@ private:
     /* Auto-rotate: poll the IMU and rotate the display when the board is
      * on its side or upside down. */
     void updateOrientation();
+    /* Rotate the UI for a display rotation (build #60): arcs by
+     * property, labels by style transform, gear by repositioning.
+     * See the implementation comment in MuseUi.cpp. */
+    void applyUiRotation(int deg);
     /* Show the caption scrim only while video is on and a caption shows. */
     void updateCaptionScrim();
     void setMeterVisible(bool visible);
