@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctype.h>
 #include <dirent.h>
 #include <math.h>
 #include <strings.h>
@@ -1218,6 +1219,229 @@ cJSON *avatar_emote_command(cJSON *params)
     return result;
 }
 
+// ---- app.list / app.open ----
+//
+// Switch to another installed app from Link. The apps are enumerated
+// at runtime through the system context's manager — ids are never
+// hardcoded (install order in main.cpp assigns them sequentially from
+// 1, and a CONFIG-disabled app simply isn't installed), and the names
+// come from each app's own registration (App::getName). Starting
+// another app pauses Muse (it is not closed), so the Link session
+// stops while the other app is in front and the agent cannot command
+// a return remotely — there is no return in this build.
+//
+// The switch itself runs on a one-shot timer, not inline: the reply
+// to this command is only sent after commandCallback returns, and
+// starting the app pauses Muse synchronously — switching inline
+// would tear the session down before the reply goes out (same
+// reply-first pattern as device.reboot). Opening the app that is
+// already in front is a harmless no-op that still replies ok.
+
+systems::base::Context *muse_system_context()
+{
+    MuseApp *app = MuseApp::instance();
+    return app ? app->getSystemContext() : nullptr;
+}
+
+systems::base::Manager *muse_app_manager()
+{
+    systems::base::Context *context = muse_system_context();
+    return context ? &context->getManager() : nullptr;
+}
+
+// Installed ids are sequential from APP_ID_MIN with no gaps
+// (installApp assigns _app_free_id++), so probing stops at the first
+// uninstalled id. Capped so a surprise never loops forever.
+constexpr int kAppProbeMax = 64;
+
+// Case-insensitive name match that also ignores spaces, so "btmusic"
+// and "bt music" both match the registered "BT Music".
+bool app_name_matches(const char *registered, const char *wanted)
+{
+    if (!registered || !wanted) {
+        return false;
+    }
+    const unsigned char *r = (const unsigned char *)registered;
+    const unsigned char *w = (const unsigned char *)wanted;
+    for (;;) {
+        while (*r == ' ') {
+            r++;
+        }
+        while (*w == ' ') {
+            w++;
+        }
+        if (*r == '\0' || *w == '\0') {
+            return *r == '\0' && *w == '\0';
+        }
+        if (tolower(*r) != tolower(*w)) {
+            return false;
+        }
+        r++;
+        w++;
+    }
+}
+
+systems::base::App *resolve_app_by_name(systems::base::Manager *manager, const char *name)
+{
+    for (int id = systems::base::App::APP_ID_MIN;
+         id < systems::base::App::APP_ID_MIN + kAppProbeMax; id++) {
+        systems::base::App *app = manager->getInstalledApp(id);
+        if (!app) {
+            break;
+        }
+        if (app_name_matches(app->getName(), name)) {
+            return app;
+        }
+    }
+    return nullptr;
+}
+
+// The installed names, comma-separated, for the unknown-app error —
+// built from the installed apps so it can never list one that isn't
+// there. Truncates at the buffer end; the list is advisory.
+void installed_app_names(systems::base::Manager *manager, char *buf, size_t buf_len)
+{
+    size_t used = 0;
+    buf[0] = '\0';
+    for (int id = systems::base::App::APP_ID_MIN;
+         id < systems::base::App::APP_ID_MIN + kAppProbeMax; id++) {
+        systems::base::App *app = manager->getInstalledApp(id);
+        if (!app) {
+            break;
+        }
+        const char *name = app->getName() ? app->getName() : "";
+        int n = snprintf(buf + used, buf_len - used, "%s%s", used ? ", " : "", name);
+        if (n < 0 || (size_t)n >= buf_len - used) {
+            break;
+        }
+        used += (size_t)n;
+    }
+}
+
+cJSON *app_list_command()
+{
+    systems::base::Manager *manager = muse_app_manager();
+    if (!manager) {
+        return command_error("unavailable", "the Muse app is not showing");
+    }
+    systems::base::App *active = manager->getActiveApp();
+    cJSON *result = cJSON_CreateObject();
+    cJSON *apps = cJSON_AddArrayToObject(result, "apps");
+    if (!result || !apps) {
+        cJSON_Delete(result);
+        return command_error("out_of_memory", "failed to allocate app list");
+    }
+    for (int id = systems::base::App::APP_ID_MIN;
+         id < systems::base::App::APP_ID_MIN + kAppProbeMax; id++) {
+        systems::base::App *app = manager->getInstalledApp(id);
+        if (!app) {
+            break;
+        }
+        cJSON *entry = cJSON_CreateObject();
+        cJSON_AddNumberToObject(entry, "id", id);
+        cJSON_AddStringToObject(entry, "name", app->getName() ? app->getName() : "");
+        cJSON_AddBoolToObject(entry, "active", app == active);
+        cJSON_AddItemToArray(apps, entry);
+    }
+    cJSON_AddBoolToObject(result, "ok", true);
+    return result;
+}
+
+static int s_app_open_target_id = -1;
+static esp_timer_handle_t s_app_open_timer = nullptr;
+
+void app_open_timer_cb(void *arg)
+{
+    (void)arg;
+    int target_id = s_app_open_target_id;
+    s_app_open_target_id = -1;
+    systems::base::Context *context = muse_system_context();
+    if (!context || target_id < systems::base::App::APP_ID_MIN) {
+        return;
+    }
+    // The manager callback runs synchronously and does LVGL work
+    // (pausing Muse, running the target), so hold the display lock —
+    // the MuseUi::showText pattern. Nothing in the synchronous pause
+    // path re-takes the lock (pause only queues AppHidden; the Link
+    // teardown runs later on the control task).
+    if (!board_display_lock(-1)) {
+        return;
+    }
+    systems::base::Context::AppEventData event = {
+        .id = target_id,
+        .type = systems::base::Context::AppEventType::START,
+        .data = nullptr,
+    };
+    context->sendAppEvent(&event);
+    board_display_unlock();
+}
+
+cJSON *app_open_command(cJSON *params)
+{
+    cJSON *app_param = cJSON_GetObjectItem(params, "app");
+    if (!app_param || (cJSON_IsString(app_param) &&
+                       (!app_param->valuestring || !app_param->valuestring[0]))) {
+        return command_error("missing_param", "app is required");
+    }
+    if (!cJSON_IsString(app_param) && !cJSON_IsNumber(app_param)) {
+        return command_error("invalid_params", "app must be a name or an id");
+    }
+    systems::base::Manager *manager = muse_app_manager();
+    if (!manager) {
+        return command_error("unavailable", "the Muse app is not showing");
+    }
+    systems::base::App *target = nullptr;
+    if (cJSON_IsNumber(app_param)) {
+        int id = app_param->valueint;
+        if (manager->checkAppID_Valid(id)) {
+            target = manager->getInstalledApp(id);
+        }
+    } else {
+        // A numeric string is an id; anything else is a name.
+        char *end = nullptr;
+        long id = strtol(app_param->valuestring, &end, 10);
+        if (end && *end == '\0' && id > 0 && id < 1000 &&
+            manager->checkAppID_Valid((int)id)) {
+            target = manager->getInstalledApp((int)id);
+        } else {
+            target = resolve_app_by_name(manager, app_param->valuestring);
+        }
+    }
+    if (!target) {
+        char names[256];
+        installed_app_names(manager, names, sizeof(names));
+        char msg[320];
+        snprintf(msg, sizeof(msg), "unknown app (%s)", names);
+        return command_error("invalid_params", msg);
+    }
+    const char *name = target->getName() ? target->getName() : "";
+    int id = target->getId();
+    // Already in front: nothing to do, still a success.
+    if (manager->getActiveApp() == target) {
+        cJSON *result = cJSON_CreateObject();
+        cJSON_AddBoolToObject(result, "ok", true);
+        cJSON_AddStringToObject(result, "app", name);
+        cJSON_AddNumberToObject(result, "id", id);
+        return result;
+    }
+    if (!s_app_open_timer) {
+        const esp_timer_create_args_t args = {
+            .callback = app_open_timer_cb,
+            .name = "app_open",
+        };
+        if (esp_timer_create(&args, &s_app_open_timer) != ESP_OK) {
+            return command_error("out_of_memory", "cannot schedule the app switch");
+        }
+    }
+    s_app_open_target_id = id;
+    esp_timer_start_once(s_app_open_timer, 500 * 1000);
+    cJSON *result = cJSON_CreateObject();
+    cJSON_AddBoolToObject(result, "ok", true);
+    cJSON_AddStringToObject(result, "app", name);
+    cJSON_AddNumberToObject(result, "id", id);
+    return result;
+}
+
 // ---- voice.play_url ----
 //
 // Downloads an MP3 from a URL and plays it through the speaker. The
@@ -2231,10 +2455,16 @@ cJSON *MuseLink::commandCallback(
     if (strcmp(command, "avatar.emote") == 0) {
         return avatar_emote_command(params);
     }
+    if (strcmp(command, "app.list") == 0) {
+        return app_list_command();
+    }
+    if (strcmp(command, "app.open") == 0) {
+        return app_open_command(params);
+    }
 
     // Not implemented via Link: device.list_vms / set_vm / reset_vm /
     // unpair are handled locally by the settings page; device.discover,
-    // camera.capture, ble.*, app.* and bug.report have no hardware
+    // camera.capture, ble.* and bug.report have no hardware
     // behind them on this board.
     char msg[128];
     snprintf(msg, sizeof(msg), "unsupported command: %s", command);

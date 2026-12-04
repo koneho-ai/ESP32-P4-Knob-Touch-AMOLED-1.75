@@ -1618,6 +1618,25 @@ static char *build_register_json(void) {
     }
 #endif
 
+    // Installed apps: list them, or open one by name or id. Opening
+    // another app pauses Muse (Link stops while it is in front), so
+    // there is no return command in this build.
+    add_command(commands, "app.list",
+                "List the installed apps, with ids and which one is in front.",
+                nullptr, nullptr);
+    cJSON_AddNumberToObject(
+        cJSON_GetObjectItem(commands, "app.list"), "timeout_ms", 10000);
+    cJSON *app_open_required = cJSON_CreateObject();
+    cJSON_AddItemToObject(app_open_required, "app",
+                          string_param("App name, e.g. calculator, draw, "
+                                       "music, or an installed app id."));
+    add_command(commands, "app.open",
+                "Open an installed app by name or id. Muse pauses while "
+                "it is in front.",
+                app_open_required, nullptr);
+    cJSON_AddNumberToObject(
+        cJSON_GetObjectItem(commands, "app.open"), "timeout_ms", 10000);
+
     // OTA avatar clips: downloads a file from a URL to the SD card.
     // The board fetches it itself; the name is the only caller-controlled
     // part and it is saved as /sdcard/avatar/<name>.avi.
