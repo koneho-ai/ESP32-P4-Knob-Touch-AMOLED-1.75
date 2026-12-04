@@ -1353,11 +1353,17 @@ cJSON *app_list_command()
 }
 
 static int s_app_open_target_id = -1;
-static esp_timer_handle_t s_app_open_timer = nullptr;
+// The pending switch, if any — a second app.open while one is armed
+// fails loudly (timer_failed) instead of queueing a second switch,
+// the same behaviour #67 had with esp_timer_start_once.
+static lv_timer_t *s_app_open_timer = nullptr;
 
-void app_open_timer_cb(void *arg)
+void app_open_timer_cb(lv_timer_t *timer)
 {
-    (void)arg;
+    (void)timer;
+    // One-shot (repeat_count 1): LVGL deletes the timer after this
+    // callback returns, so clear the pending marker first.
+    s_app_open_timer = nullptr;
     int target_id = s_app_open_target_id;
     s_app_open_target_id = -1;
     ESP_LOGI(APP_OPEN_TAG, "timer fired, target id %d", target_id);
@@ -1367,16 +1373,16 @@ void app_open_timer_cb(void *arg)
                  context ? "ok" : "null", target_id);
         return;
     }
-    // The manager callback runs synchronously and does LVGL work
-    // (pausing Muse, running the target), so hold the display lock —
-    // the MuseUi::showText pattern. Nothing in the synchronous pause
-    // path re-takes the lock (pause only queues AppHidden; the Link
-    // teardown runs later on the control task).
-    if (!board_display_lock(-1)) {
-        ESP_LOGW(APP_OPEN_TAG, "abort: board_display_lock failed, target id %d",
-                 target_id);
-        return;
-    }
+    // This runs on the LVGL task (16 KB stack), not the ESP timer task
+    // (3,584 bytes) — the switch drives processAppRun →
+    // processAppPause (stopLink, closeTurn, audio shutdown) plus the
+    // target's full LVGL UI creation, far more than the timer task's
+    // stack; running it there overflowed and panicked the chip (the
+    // build #67 crash). No display lock: the callback is already on
+    // the LVGL task, and the lock is only for LVGL access from other
+    // tasks. Nothing in the synchronous pause path re-takes the lock
+    // (pause only queues AppHidden; the Link teardown runs later on
+    // the control task).
     systems::base::Context::AppEventData event = {
         .id = target_id,
         .type = systems::base::Context::AppEventType::START,
@@ -1385,7 +1391,6 @@ void app_open_timer_cb(void *arg)
     bool sent = context->sendAppEvent(&event);
     ESP_LOGI(APP_OPEN_TAG, "sendAppEvent START id %d: %s", target_id,
              sent ? "ok" : "failed");
-    board_display_unlock();
 }
 
 cJSON *app_open_command(cJSON *params)
@@ -1444,22 +1449,25 @@ cJSON *app_open_command(cJSON *params)
         cJSON_AddNumberToObject(result, "id", id);
         return result;
     }
-    if (!s_app_open_timer) {
-        const esp_timer_create_args_t args = {
-            .callback = app_open_timer_cb,
-            .name = "app_open",
-        };
-        if (esp_timer_create(&args, &s_app_open_timer) != ESP_OK) {
-            return command_error("out_of_memory", "cannot schedule the app switch");
-        }
+    // A switch is already armed: fail loudly rather than queue a
+    // second one (same behaviour #67 had with esp_timer_start_once).
+    if (s_app_open_timer) {
+        return command_error("timer_failed", "an app switch is already pending");
     }
     s_app_open_target_id = id;
-    esp_err_t err = esp_timer_start_once(s_app_open_timer, 500 * 1000);
-    if (err != ESP_OK) {
-        ESP_LOGW(APP_OPEN_TAG, "esp_timer_start_once failed (%s), target id %d",
-                 esp_err_to_name(err), id);
+    // LVGL one-shot timer — the switch runs on the LVGL task (16 KB
+    // stack). The old esp_timer ran it on the ESP timer task (3,584
+    // bytes), whose stack overflowed and panicked the chip (the build
+    // #67 crash): the synchronous switch drives processAppRun →
+    // processAppPause plus the target's full LVGL UI creation. Same
+    // one-shot pattern as the show_text / call-ended timers.
+    lv_timer_t *timer = lv_timer_create(app_open_timer_cb, 500, nullptr);
+    if (!timer) {
+        ESP_LOGW(APP_OPEN_TAG, "lv_timer_create failed, target id %d", id);
         return command_error("timer_failed", "cannot schedule the app switch");
     }
+    lv_timer_set_repeat_count(timer, 1);
+    s_app_open_timer = timer;
     ESP_LOGI(APP_OPEN_TAG, "armed for id %d (%s), firing in 500 ms", id, name);
     cJSON *result = cJSON_CreateObject();
     cJSON_AddBoolToObject(result, "ok", true);
