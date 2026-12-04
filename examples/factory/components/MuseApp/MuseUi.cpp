@@ -16,6 +16,7 @@
 #include "app_fonts.h"
 #include "board_app.h"
 #include "imu_service.h"
+#include "rotation_service.h"  /* rotation_service_get_rotation, for currentRotationDeg */
 #include "esp_heap_caps.h"
 #include "esp_lcd_panel_commands.h"  /* LCD_CMD_MADCTL, for panel-level rotation */
 #include "esp_lcd_panel_io.h"        /* esp_lcd_panel_io_tx_param, for MADCTL */
@@ -488,6 +489,7 @@ bool MuseUi::create(
         lv_obj_add_flag(seg, LV_OBJ_FLAG_HIDDEN);
         _meter[i] = seg;
     }
+    _meter_cy = kScreenPx / 2 + meter_y;   /* build #65: meter home centre y */
     _meter_visible = false;
 
     // The state name at the top, in the mode's accent. The SDK uses
@@ -672,8 +674,6 @@ void MuseUi::destroyView()
     _shake_last_sign = 0;
     _shake_holdoff_until_us = 0;
     _shake_cooldown_until_us = 0;
-    _orient_pending = -1;
-    _orient_last_poll_us = 0;
     // Liveness off first (under the mutex, so a download in flight either
     // finishes before this or refuses after), then free the image buffer
     // while the mutex still serializes with the download task.
@@ -711,6 +711,7 @@ void MuseUi::destroyView()
     _caption = nullptr;
     _hint_label = nullptr;
     _cap_box_h = 0;
+    _meter_cy = 0;
     for (int i = 0; i < kMeterSegs; i++) {
         _meter[i] = nullptr;
     }
@@ -1415,9 +1416,9 @@ void MuseUi::frameTick()
     /* Shake -> dizzy (idle only). Runs before the video pick so a shake
      * shows the dizzy clip on the same tick. */
     updateShake();
-    /* Auto-rotate: turn the UI when the board is on its side or upside
-     * down. Runs on the same tick as the shake poll. */
-    updateOrientation();
+    /* Orientation is owned by the rotation service (build #65) — it
+     * polls the IMU and calls MuseApp::onDisplayRotationChanged.
+     * updateOrientation() lived here until build #65. */
     /* Idle variety: once the current idle clip has looped, pick a new
      * random one (different from the one just played). The new clip
      * starts at loops()=0, so the tracker resets on a successful pick;
@@ -1872,54 +1873,6 @@ void MuseUi::updateShake()
     _shake_last_sign = 0;
 }
 
-/*
- * Auto-rotate: turn the UI when the board is on its side or upside down.
- * The accel is in the screen's frame (x right, y top, z out; face-up reads
- * (0, 0, 1)) and reads the support force, opposite to gravity, so the
- * physical tilt angle is atan2(-ax, ay): 0 upright, 90 top points right,
- * 180 upside down, 270 top points left.
- *
- * LVGL's rotation runs OPPOSITE to the physical tilt. LVGL ROTATION_90
- * displays the image 90 deg counter-clockwise (its top edge lands on the
- * panel's left edge) — verified against lv_display_rotate_point(),
- * lv_display_rotate_area(), and LVGL's own matrix test, where ROTATION_90
- * is a 270-degree matrix turn. A board turned 90 deg clockwise (top points
- * right) has its left edge up in the world, so the UI's top must land on
- * the panel's left edge: that is LVGL 90, which is atan2(-ax, ay) = 90 for
- * that tilt. The earlier atan2(ax, ay) turned the picture the wrong way;
- * it was never visible on hardware because lv_display_set_rotation() alone
- * does not move any pixels on this panel (see below).
- * Only rotates when the in-plane gravity is clear (max(|ax|, |ay|) > 0.7 g);
- * lying flat keeps the current rotation. A new orientation must hold for
- * 400 ms before it is applied, and quantizing to the nearest 90 is itself
- * the 45 hysteresis: a new quadrant is only the nearest one once the angle
- * is more than 45 from the current rotation. Uses the existing imu_service;
- * if it has no sample yet (still calibrating) or is gone, this silently
- * does nothing. LVGL 9 rotates touch with the display (indev_pointer_proc
- * calls lv_display_rotate_point), so no touch transform is needed. The
- * display is square (466x466), so 90/270 do not change the resolution.
- * Display-level, so the video, overlays and knob all rotate with it.
- *
- * Panel-level rotation: lv_display_set_rotation() only flips LVGL's flag.
- * The ESP LVGL adapter bakes rotation in at registration (board_app.c
- * registers ROTATE_0) and its MIPI flush path reads only that config-time
- * value and does no software rotation, so the flag alone leaves the pixels
- * exactly where they were — the #54/#57 symptom. The CO5300 MIPI driver
- * implements neither mirror nor swap_xy, so build #58 sent MADCTL (0x36)
- * directly over the panel IO, the same channel
- * board_display_brightness_set() already uses at runtime for 0x51.
- * Build #60: that MADCTL route is WRONG for 90/270 — the CO5300 has no
- * MV bit (datasheet 7.5.29: MADCTL is MY MX - - RGB - - -; the SPI
- * driver confirms swap_xy/mirror_y are unsupported, and Waveshare's
- * docs state setRotation() "does not transpose pixels for a 90 or 270
- * degree rotation"), so 0xA0/0x60 set the undefined D5 bit and the image
- * lands off-centre (at 90 deg clockwise the ring is barely visible in
- * the top/right corner). 90/270 now send MADCTL 0x00 (panel stays
- * native) and the transpose is done on the host: the video frame is
- * rotated in the PPA (MuseVideoAvatar::setRotation) and the UI is
- * rotated per element below. 0/180 keep the panel flip (0x00 / 0xC0),
- * which uses only real MADCTL bits and works.
- */
 /* MADCTL (0x36) value for a rotation. Build #60: the CO5300 has NO MV
  * bit (datasheet 7.5.29: the parameter is MY MX - - RGB - - -; the SPI
  * driver confirms swap_xy/mirror_y are unsupported, and Waveshare's docs
@@ -1939,116 +1892,34 @@ static uint8_t madctl_for_rotation(int rotation_deg)
     }
 }
 
-void MuseUi::updateOrientation()
-{
-    /* Do NOT gate on _imu_started: that flag is set once in createView
-     * and can get out of sync with the refcounted imu_service lifecycle
-     * (a create/destroy imbalance leaves the IMU task sampling while the
-     * flag is false). imu_service_get() is the ground truth for whether
-     * IMU data is available — sensors.read proves the IMU samples while
-     * this gate was silently dropping every poll. */
-    const int64_t now = esp_timer_get_time();
-    if (now - _orient_last_poll_us < 200000) {
-        return;   /* ~200 ms poll: 5x per second */
-    }
-    _orient_last_poll_us = now;
-    imu_sample_t s;
-    if (imu_service_get(&s) != ESP_OK) {
-        return;
-    }
-    const float ax = s.accel[0];
-    const float ay = s.accel[1];
-    /* Throttled diagnostic (1 Hz): proves this runs and shows what the
-     * orientation code sees, so a future "screen does not turn" can be
-     * told apart from "orientation never runs". */
-    if (now - _orient_last_diag_us >= 1000000) {
-        _orient_last_diag_us = now;
-        ESP_LOGI(TAG, "orient: ax %.2f ay %.2f flat=%d", ax, ay,
-                 fmaxf(fabsf(ax), fabsf(ay)) <= 0.7f ? 1 : 0);
-    }
-    if (fmaxf(fabsf(ax), fabsf(ay)) <= 0.7f) {
-        _orient_pending = -1;   /* flat or free-fall: keep the rotation */
-        return;
-    }
-    /* Physical tilt angle, quantized to the nearest 90. atan2f returns
-     * [-pi, pi]; normalize to [0, 360). The negated ax is the LVGL
-     * rotation, not the tilt angle (see the function comment): LVGL 90 is
-     * a counter-clockwise turn of the image, so the rotation that keeps
-     * the UI upright is atan2f(-ax, ay). */
-    float deg = atan2f(-ax, ay) * 180.0f / 3.14159265f;
-    if (deg < 0.0f) {
-        deg += 360.0f;
-    }
-    const int quant = ((int)(deg + 45.0f) / 90 % 4) * 90;
-    lv_display_t *disp = lv_display_get_default();
-    if (!disp) {
-        return;
-    }
-    /* lv_display_rotation_t is the sequential enum 0/1/2/3 for 0/90/180/270. */
-    const int current = (int)lv_display_get_rotation(disp) * 90;
-    if (quant == current) {
-        _orient_pending = -1;
-        return;
-    }
-    if (quant != _orient_pending) {
-        _orient_pending = quant;
-        _orient_pending_since_us = now;
-        return;
-    }
-    if (now - _orient_pending_since_us < 400000) {
-        return;   /* not stable yet */
-    }
-    _orient_pending = -1;
-    /* Keep the LVGL call: it is what rotates touch (indev_pointer_proc
-     * calls lv_display_rotate_point with this flag). It does not move any
-     * pixels on this panel — the MADCTL write and the host rotation below
-     * do that. */
-    lv_display_set_rotation(disp, (lv_display_rotation_t)(quant / 90));
-    /* Panel-level rotation, only when the target actually changes (this
-     * block runs once per accepted rotation, after the 400 ms hold).
-     * The CO5300 MIPI driver has no mirror/swap_xy ops, so MADCTL goes
-     * straight over the panel IO. A DCS command mid-stream is the same
-     * mechanism the brightness command already uses at runtime.
-     * Build #60: 90/270 send 0x00 (no MV — the panel cannot transpose);
-     * the transpose is done on the host. 0/180 keep the panel flip. */
-    esp_lcd_panel_io_handle_t io = board_display_get_panel_io_handle();
-    const uint8_t madctl = madctl_for_rotation(quant);
-    if (io) {
-        esp_err_t err = esp_lcd_panel_io_tx_param(io, LCD_CMD_MADCTL, &madctl, 1);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "auto-rotate: MADCTL 0x%02x failed: %s", madctl, esp_err_to_name(err));
-        }
-    } else {
-        ESP_LOGW(TAG, "auto-rotate: no panel IO handle; LVGL rotation only");
-    }
-    /* Host-side transpose for 90/270 (build #60). The video frame is
-     * rotated in the PPA (MuseVideoAvatar::setRotation), so it stays at
-     * 24 fps with no CPU copy; the UI is rotated per element below.
-     * 0/180 need no host rotation: the panel flip does it. */
-    _video.setRotation(quant);
-    applyUiRotation(quant);
-    /* Force a full redraw with the new rotation: the DSI panel must
-     * re-render, not just keep showing the old framebuffer. */
-    lv_obj_invalidate(lv_screen_active());
-    ESP_LOGI(TAG, "auto-rotate: %d -> %d (ax %.2f ay %.2f) MADCTL 0x%02x", current, quant, ax, ay, madctl);
-}
-
 int MuseUi::currentRotationDeg() const
 {
-    lv_display_t *disp = lv_display_get_default();
-    return disp ? (int)lv_display_get_rotation(disp) * 90 : 0;
+    /* The rotation service's accepted rotation — NOT the LVGL flag
+     * (the flag stays 0 for 90/270, see rotation_helper.hpp). Reading
+     * the flag here would un-transpose the UI on every text change
+     * while rotated (updateTexts re-applies the rotation below). */
+    return rotation_service_get_rotation();
+}
+
+void MuseUi::applyDisplayRotation(int deg)
+{
+    _video.setRotation(deg);
+    applyUiRotation(deg);
 }
 
 /* Rotate the UI for a display rotation (build #60). The panel cannot
  * transpose, so 90/270 are done here on the host; 0/180 are the panel
  * flip and need no software rotation.
  *
- * The LVGL display rotation flag stays set (it rotates touch), so the
- * rendering rotation must NOT use a transform on a tappable ancestor —
- * that would double-rotate touch (the flag already maps the physical
- * tap to the widget's logical position, and the transform's inverse
- * would move it away again). Instead each element is rotated in a way
- * that leaves its hit area alone:
+ * The LVGL display rotation flag stays 0 for 90/270 (build #65 — the
+ * flag is only the input-mapping setting, and setting it would make a
+ * tap land at the element's home position instead of on the transposed
+ * element; see rotation_helper.hpp), so the input is identity and a
+ * tap lands where the element is drawn. The rendering rotation must
+ * NOT use a transform on a tappable ancestor: a transform moves the
+ * glyphs without moving the hit area (LVGL hit-tests the
+ * untransformed coords), so the tap would miss. Instead each element
+ * is rotated in a way that leaves its hit area alone:
  *  - arcs (_ring, _notify_ring): lv_arc_set_rotation, a property, not
  *    a transform; the rings are not clickable.
  *  - labels (_state_label, _caption, _hint_label, _text_label, _avatar):
@@ -2070,7 +1941,11 @@ int MuseUi::currentRotationDeg() const
  *    its icon label child is transform-rotated. The new position is
  *    the old centre rotated around the screen centre by the display
  *    rotation (LVGL ROTATION_90 matrix: (x, y) -> (y, H-1-x)).
- * The meter segments are not rotated (transient, listening only).
+ *  - meter segments (_meter[]): square, so no glyph rotation — each
+ *    segment's CENTRE is rotated around the screen centre by the display
+ *    rotation (build #65; the row becomes a vertical column along the
+ *    bottom edge of the user's view at 90/270). Home centres are
+ *    constants (_meter_cy + the kMeterSeg* offsets), never read back.
  * The QR canvas is not rotated (a QR code scans at any rotation). */
 void MuseUi::applyUiRotation(int deg)
 {
@@ -2167,6 +2042,21 @@ void MuseUi::applyUiRotation(int deg)
         place_centre(_caption_scrim, nx, ny);
         place_centre(_caption, nx, ny);
     }
+    if (_meter_cy > 0) {
+        /* The level meter (build #65): a horizontal row of 14 square
+         * segments, home centres (233 + x_i, _meter_cy). At 90/270 each
+         * segment's centre rotates around the screen centre by the display
+         * rotation, so the row becomes a vertical column along the bottom
+         * edge of the user's view. Segments are square, so they need no
+         * glyph rotation — repositioning only. x_i is recomputed from the
+         * same kMeterSeg* constants as createView, never read back. */
+        const int span = kMeterSegs * (kMeterSegPx + kMeterGapPx) - kMeterGapPx;
+        for (int i = 0; i < kMeterSegs; i++) {
+            const int hx = rcx - span / 2 + i * (kMeterSegPx + kMeterGapPx) + kMeterSegPx / 2;
+            rotate_pt(hx, _meter_cy, hd, nx, ny);
+            place_centre(_meter[i], nx, ny);
+        }
+    }
     if (_gear) {
         if (host_rot) {
             /* Reposition the button (no transform on it): rotate its
@@ -2192,24 +2082,25 @@ void MuseUi::applyUiRotation(int deg)
     }
 }
 
-/* Restore the unrotated state (build #61). The LVGL rotation flag is
- * global: if Muse leaves it at 90/270, every other app (launcher,
- * MacroPad, Settings) draws unrotated while touch stays rotated, so all
- * its targets are off. Reset the flag, the panel MADCTL, the video and
- * the UI to home. No-op when already unrotated — the flag and the
- * MADCTL are always set together in updateOrientation, so flag 0 means
- * the panel and the UI are already home. Full system-wide rotation is
- * out of scope here: each app would need the Muse treatment for 90/270
- * since the CO5300 cannot transpose. */
+/* Restore the unrotated state (build #61). Retained for debugging /
+ * fallback only (build #65): the rotation service owns the rotation
+ * now, so no lifecycle path calls this anymore — forcing 0 while the
+ * board is tilted would fight the service (it re-rotates after
+ * 400 ms). Resets the flag, the panel MADCTL, the video and the UI to
+ * home. No-op when already unrotated. The guard reads the service's
+ * rotation, not the flag: the flag stays 0 for 90/270 (see
+ * rotation_helper.hpp), so a flag-based guard would never fire while
+ * rotated. */
 void MuseUi::resetRotation()
 {
-    lv_display_t *disp = lv_display_get_default();
-    if (!disp || lv_display_get_rotation(disp) == LV_DISPLAY_ROTATION_0) {
+    const int current = rotation_service_get_rotation();
+    if (current == 0) {
         return;
     }
-    const int current = (int)lv_display_get_rotation(disp) * 90;
-    _orient_pending = -1;   /* drop any stale candidate; resume re-debounces */
-    lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_0);
+    lv_display_t *disp = lv_display_get_default();
+    if (disp) {
+        lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_0);
+    }
     esp_lcd_panel_io_handle_t io = board_display_get_panel_io_handle();
     const uint8_t madctl = madctl_for_rotation(0);   /* 0x00 */
     if (io) {

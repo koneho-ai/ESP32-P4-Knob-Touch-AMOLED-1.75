@@ -110,10 +110,19 @@ public:
     );
     void destroy();
     /* Restore the unrotated state (build #61): LVGL rotation flag back
-     * to 0, panel MADCTL to 0x00, video and UI back to home. Called when
-     * the Muse app stops being foreground, so other apps get matching
-     * unrotated touch and screen. No-op when already unrotated. */
+     * to 0, panel MADCTL to 0x00, video and UI back to home. Retained
+     * for debugging/fallback only — the rotation service owns the
+     * rotation now (build #65), and calling this while the board is
+     * tilted fights the service (it re-rotates after 400 ms). No
+     * lifecycle path calls it anymore. No-op when already unrotated. */
     void resetRotation();
+    /* Apply a display rotation the rotation service accepted (build
+     * #65): the video frame (PPA) and the UI (applyUiRotation) for
+     * that rotation. The service already set the LVGL flag and the
+     * panel MADCTL — this must not set them. Called by MuseApp from
+     * onDisplayRotationChanged and after (re)creating the view, so
+     * the UI matches the current rotation when the app comes up. */
+    void applyDisplayRotation(int deg);
 
     void setNetworkReady(bool ready);
     void setStatus(const char *status);
@@ -279,14 +288,13 @@ private:
     void updateMeter();
     /* Shake -> dizzy: poll the IMU and trigger the dizzy clip on a shake. */
     void updateShake();
-    /* Auto-rotate: poll the IMU and rotate the display when the board is
-     * on its side or upside down. */
-    void updateOrientation();
     /* Rotate the UI for a display rotation (build #60): arcs by
      * property, labels by style transform, gear by repositioning.
      * See the implementation comment in MuseUi.cpp. */
     void applyUiRotation(int deg);
-    /* The display rotation flag, in degrees (0/90/180/270). */
+    /* The accepted display rotation, in degrees (0/90/180/270) —
+     * the rotation service's state, NOT the LVGL flag (the flag stays
+     * 0 for 90/270, see rotation_helper.hpp). */
     int currentRotationDeg() const;
     /* Show the caption scrim only while video is on and a caption shows. */
     void updateCaptionScrim();
@@ -402,11 +410,6 @@ private:
     int64_t _shake_holdoff_until_us = 0;    /* 1.5 s after a trigger */
     int64_t _shake_cooldown_until_us = 0;   /* 6 s after a trigger */
     int64_t _dizzy_until_us = 0;            /* dizzy clip window (4 s) */
-    /* Auto-rotate: QMI8658 via imu_service, polled from frameTick. */
-    int64_t _orient_last_poll_us = 0;
-    int _orient_pending = -1;               /* candidate rotation (0/90/180/270), -1 = none */
-    int64_t _orient_pending_since_us = 0;   /* when the candidate first appeared */
-    int64_t _orient_last_diag_us = 0;       /* last 1 Hz orient diagnostic */
     /* Build #62: caption box height, set in createView. The caption and
      * its scrim share the home centre (screen-centre x, 233 +
      * _caption_top + _cap_box_h/2 y). The state/hint home centres are
@@ -416,6 +419,11 @@ private:
      * put the status text in the middle of the screen and the caption
      * off-screen down-right. */
     int _cap_box_h = 0;
+    /* Build #65: meter home centre y (absolute), set in createView. The
+     * 14 level-meter segments share this centre y; their home centre x
+     * offsets come from the kMeterSeg* constants, never read back from
+     * the objects (same rule as the caption home centre above). */
+    int _meter_cy = 0;
     bool _imu_started = false;
     char _speaking_clip[32] = "speaking";
     char _idle_clip[32] = "gentle";   /* current idle clip (random pool) */
