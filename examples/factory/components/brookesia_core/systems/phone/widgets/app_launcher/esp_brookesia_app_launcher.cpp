@@ -308,6 +308,8 @@ bool AppLauncher::applyRotation(int deg)
     ESP_UTILS_CHECK_FALSE_RETURN(checkInitialized(), false, "Not initialized");
     ESP_UTILS_CHECK_FALSE_RETURN((deg == 0) || (deg == 90) || (deg == 180) || (deg == 270), false,
                                  "Invalid rotation(%d)", deg);
+    ESP_UTILS_LOGI("Apply rotation(%d): page %d, scroll (%d, %d)", deg, _table_current_page_index,
+                   lv_obj_get_scroll_x(_table_obj.get()), lv_obj_get_scroll_y(_table_obj.get()));
 
     /* All geometry below is the 466x466 home layout transposed. The
      * screen is square, so transposing swaps w/h and the rotated
@@ -387,12 +389,39 @@ bool AppLauncher::applyRotation(int deg)
         }
     }
 
+    /* Reset the scroll BEFORE the flex re-runs: the table's pages
+     * are positioned by the flex PLUS the table's scroll offset, so
+     * re-running the flex with the stale scroll from the previous
+     * orientation lands the pages off-screen (x = -699 at 0/180,
+     * +699 at 90, +805 at 270). 0 is always within bounds, so the
+     * reset cannot be clamped, and the re-scroll below then restores
+     * the current page from a known state. */
+    lv_obj_scroll_to_x(_table_obj.get(), 0, LV_ANIM_OFF);
+    lv_obj_scroll_to_y(_table_obj.get(), 0, LV_ANIM_OFF);
+
     /* Flush the layout before placing the icons: the icons' cells
      * are laid out at home by their COLUMN flex, so the capture in
      * AppLauncherIcon::applyRotation reads their home centres, and
      * the pages are at their transposed positions before the scroll
      * below. */
     lv_obj_update_layout(_table_obj.get());
+
+    /* The scroll offset does not survive the transpose: at home the
+     * table is scrolled horizontally to the current page, transposed
+     * the pages stack vertically. Re-scroll to the current page so
+     * the same page stays in front. (scrollToPage would early-return
+     * — the page index did not change — so scroll directly.) This
+     * runs BEFORE the icon loop on purpose: nothing below may skip
+     * it, and _rotation_deg is set here too, so a single failing
+     * icon can no longer leave the launcher half-transposed with
+     * pages off-screen and the rotation service retrying forever. */
+    if (_table_current_page_index >= 0 && _table_current_page_index < (int)_mix_objs.size()) {
+        lv_obj_add_flag(_table_obj.get(), LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_scroll_to_view_recursive(_mix_objs[_table_current_page_index].page_obj.get(), LV_ANIM_OFF);
+        lv_obj_clear_flag(_table_obj.get(), LV_OBJ_FLAG_SCROLLABLE);
+    }
+
+    _rotation_deg = deg;
 
     /* Icons: each cell's home centre comes from its ordinal in the
      * page (its child index in page_obj — insertion order, which is
@@ -419,22 +448,17 @@ bool AppLauncher::applyRotation(int deg)
         /* Page-local: the rotated centre is in screen coordinates,
          * and the page sits at the table's top-left (table_x0,
          * table_y0) — see the comment above. */
-        ESP_UTILS_CHECK_FALSE_RETURN(icon->applyRotation(deg, nx - table_x0, ny - table_y0), false,
-                                     "Apply icon rotation failed");
+        if (!icon->applyRotation(deg, nx - table_x0, ny - table_y0)) {
+            /* One bad icon must not abort the whole rotation: the
+             * re-scroll above and _rotation_deg are already done,
+             * so the launcher stays usable and the rotation service
+             * does not retry this call forever. */
+            ESP_UTILS_LOGW("Apply icon(%d) rotation failed; continuing", id_icon.first);
+        }
     }
 
-    /* The scroll offset does not survive the transpose: at home the
-     * table is scrolled horizontally to the current page, transposed
-     * the pages stack vertically. Re-scroll to the current page so
-     * the same page stays in front. (scrollToPage would early-return
-     * — the page index did not change — so scroll directly.) */
-    if (_table_current_page_index >= 0 && _table_current_page_index < (int)_mix_objs.size()) {
-        lv_obj_add_flag(_table_obj.get(), LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_scroll_to_view_recursive(_mix_objs[_table_current_page_index].page_obj.get(), LV_ANIM_OFF);
-        lv_obj_clear_flag(_table_obj.get(), LV_OBJ_FLAG_SCROLLABLE);
-    }
-
-    _rotation_deg = deg;
+    ESP_UTILS_LOGI("Apply rotation(%d) done: page %d, scroll (%d, %d)", deg, _table_current_page_index,
+                   lv_obj_get_scroll_x(_table_obj.get()), lv_obj_get_scroll_y(_table_obj.get()));
     ESP_UTILS_CHECK_FALSE_RETURN(updateActiveSpot(), false, "Update active spot failed");
 
     return true;

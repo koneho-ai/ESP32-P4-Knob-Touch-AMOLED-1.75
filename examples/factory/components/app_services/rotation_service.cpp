@@ -133,6 +133,7 @@ void reapply_launcher_if_stale()
     }
     AppLauncher *launcher = s_phone->getDisplay().getAppLauncher();
     if (launcher->getRotation() != s_current) {
+        ESP_LOGI(TAG, "launcher rotation stale (%d != %d); re-applying", launcher->getRotation(), s_current);
         launcher->applyRotation(s_current);
     }
 }
