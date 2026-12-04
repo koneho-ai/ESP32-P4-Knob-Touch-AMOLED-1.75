@@ -49,9 +49,13 @@ inline void place_centre(lv_obj_t *obj, int ncx, int ncy)
     lv_obj_set_pos(obj, ncx - lv_obj_get_width(obj) / 2, ncy - lv_obj_get_height(obj) / 2);
 }
 
+/* Mirror of rotation_helper::drawing_angle — keep in sync. 0/180
+ * return 0: the panel flip already compensates the board's
+ * physical rotation, so a glyph rotation at 180 would
+ * double-rotate the glyphs (build #72). */
 inline int drawing_angle(int deg)
 {
-    return (360 - deg) % 360;
+    return (deg == 90 || deg == 270) ? (360 - deg) % 360 : 0;
 }
 
 inline void rotate_label(lv_obj_t *obj, int deg)

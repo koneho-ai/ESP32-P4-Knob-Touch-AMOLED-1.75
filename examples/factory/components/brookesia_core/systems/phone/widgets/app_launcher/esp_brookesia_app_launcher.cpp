@@ -350,18 +350,6 @@ bool AppLauncher::applyRotation(int deg)
                           rotated ? LV_FLEX_ALIGN_START : LV_FLEX_ALIGN_CENTER);
     lv_obj_set_scroll_snap_x(_table_obj.get(), rotated ? LV_SCROLL_SNAP_NONE : LV_SCROLL_SNAP_CENTER);
     lv_obj_set_scroll_snap_y(_table_obj.get(), rotated ? LV_SCROLL_SNAP_CENTER : LV_SCROLL_SNAP_NONE);
-    int nx = 0;
-    int ny = 0;
-    launcher_rotation::rotate_point(ccx, ccy, ccx, table_h / 2, deg, nx, ny);
-    launcher_rotation::place_centre(_table_obj.get(), nx, ny);
-    /* The table's top-left in the transposed layout. The icons below
-     * are placed page-local, so their rotated screen centre must be
-     * offset by it: at 90 deg the table sits at (0,0) and the offset
-     * is a no-op, but at 270 deg it sits at (106,0) — without the
-     * offset two icons would land at screen x=482 (off-screen) and
-     * the other two in the wrong column. */
-    const int table_x0 = nx - (rotated ? table_h : table_w) / 2;
-    const int table_y0 = ny - (rotated ? table_w : table_h) / 2;
 
     /* Indicator: 466x80 ROW at the bottom at home, 80x466 COLUMN on
      * the right edge (90 deg) or the left edge (270 deg). The gap
@@ -371,8 +359,6 @@ bool AppLauncher::applyRotation(int deg)
     lv_obj_set_flex_flow(_indicator_obj.get(), rotated ? LV_FLEX_FLOW_COLUMN : LV_FLEX_FLOW_ROW);
     lv_obj_set_style_pad_column(_indicator_obj.get(), rotated ? 0 : _data.indicator.main_layout_column_pad, 0);
     lv_obj_set_style_pad_row(_indicator_obj.get(), rotated ? _data.indicator.main_layout_column_pad : 0, 0);
-    launcher_rotation::rotate_point(ccx, ccy, ccx, scr_h - ind_bottom - ind_h / 2, deg, nx, ny);
-    launcher_rotation::place_centre(_indicator_obj.get(), nx, ny);
 
     /* Pages: 466x360 ROW_WRAP at home, 360x466 when rotated, with
      * the icons placed by hand (layout NONE — the flex would fight
@@ -399,12 +385,39 @@ bool AppLauncher::applyRotation(int deg)
     lv_obj_scroll_to_x(_table_obj.get(), 0, LV_ANIM_OFF);
     lv_obj_scroll_to_y(_table_obj.get(), 0, LV_ANIM_OFF);
 
-    /* Flush the layout before placing the icons: the icons' cells
-     * are laid out at home by their COLUMN flex, so the capture in
-     * AppLauncherIcon::applyRotation reads their home centres, and
-     * the pages are at their transposed positions before the scroll
-     * below. */
+    /* Flush the layout BEFORE place_centre: lv_obj_set_size only
+     * sets the STYLE width/height — lv_obj_get_width/height read
+     * obj->coords, which stay at the OLD size until a layout
+     * refresh. Placing the table/indicator before the flush
+     * computed the top-left from the stale dimensions, landing the
+     * table 53 px off at 90/270 (and 180 via 90): the top row cut
+     * off, the bottom half empty (build #72). lv_obj_update_layout
+     * refreshes the whole screen, so one call covers the table,
+     * the indicator and the pages. The flush also lays the icons'
+     * cells out at home by their COLUMN flex, so the capture in
+     * AppLauncherIcon::applyRotation reads their home centres,
+     * and the pages are at their transposed positions before the
+     * scroll below. */
     lv_obj_update_layout(_table_obj.get());
+
+    /* Table centre, then place it — the flush above means
+     * place_centre reads the NEW dimensions. */
+    int nx = 0;
+    int ny = 0;
+    launcher_rotation::rotate_point(ccx, ccy, ccx, table_h / 2, deg, nx, ny);
+    launcher_rotation::place_centre(_table_obj.get(), nx, ny);
+    /* The table's top-left in the transposed layout. The icons below
+     * are placed page-local, so their rotated screen centre must be
+     * offset by it: at 90 deg the table sits at (0,0) and the offset
+     * is a no-op, but at 270 deg it sits at (106,0) — without the
+     * offset two icons would land at screen x=482 (off-screen) and
+     * the other two in the wrong column. */
+    const int table_x0 = nx - (rotated ? table_h : table_w) / 2;
+    const int table_y0 = ny - (rotated ? table_w : table_h) / 2;
+
+    /* Indicator centre, then place it (same fresh-size reason). */
+    launcher_rotation::rotate_point(ccx, ccy, ccx, scr_h - ind_bottom - ind_h / 2, deg, nx, ny);
+    launcher_rotation::place_centre(_indicator_obj.get(), nx, ny);
 
     /* The scroll offset does not survive the transpose: at home the
      * table is scrolled horizontally to the current page, transposed
