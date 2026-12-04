@@ -494,6 +494,10 @@ bool MuseUi::create(
     // unscii_16; the factory LVGL has no Unscii, Montserrat 16 is the
     // closest built-in.
     _state_label = lv_label_create(_root);
+    /* Build #62: fixed full-screen width and fixed height, so the label's
+     * centre can never move when the text changes ("Connecting" ->
+     * "Connected" -> "Ready"). The text is centre-aligned inside it. */
+    lv_obj_set_size(_state_label, kScreenPx, kLabelH);
     lv_obj_set_style_text_font(_state_label, &lv_font_montserrat_16, LV_PART_MAIN);
     lv_obj_set_style_text_letter_space(_state_label, 2, LV_PART_MAIN);
     lv_obj_set_style_text_color(_state_label, lv_color_hex(muse_pixel_accent(_avatar_mode)), LV_PART_MAIN);
@@ -513,6 +517,7 @@ bool MuseUi::create(
     _heard_y = _big_y;
     const int heard_art_bottom = _heard_y + _heard_px / 2 - kArtBlankRows * heard_cell;
     _caption_top = replyBottom(kCaptionWidthPx, ring_in) - cap_box_h;
+    _cap_box_h = cap_box_h;   /* build #62: caption home centre needs it */
     if (_caption_top < heard_art_bottom + 6) {
         _heard_y -= heard_art_bottom + 6 - _caption_top;   /* no room under Muse: it moves up */
     }
@@ -542,7 +547,7 @@ bool MuseUi::create(
 
     // What a tap does now, at the bottom.
     _hint_label = lv_label_create(_root);
-    lv_obj_set_size(_hint_label, kHintW, LV_SIZE_CONTENT);
+    lv_obj_set_size(_hint_label, kHintW, kLabelH);   /* build #62: fixed height, centre is a constant */
     lv_obj_align(_hint_label, LV_ALIGN_TOP_MID, 0, kHintY);
     lv_obj_set_style_text_font(_hint_label, &lv_font_montserrat_16, LV_PART_MAIN);
     lv_obj_set_style_text_color(_hint_label, lv_color_hex(kColorHint), LV_PART_MAIN);
@@ -705,7 +710,7 @@ void MuseUi::destroyView()
     _state_label = nullptr;
     _caption = nullptr;
     _hint_label = nullptr;
-    _ui_home_captured = false;   /* re-capture on the next applyUiRotation() */
+    _cap_box_h = 0;
     for (int i = 0; i < kMeterSegs; i++) {
         _meter[i] = nullptr;
     }
@@ -1381,6 +1386,12 @@ void MuseUi::updateTexts()
         setLabelTextIfChanged(_caption, text);
     }
     setLabelTextIfChanged(_hint_label, _hint);
+    /* Build #62: re-apply the rotation placement after any text change.
+     * A text change can change a content-sized label's width, which
+     * moves its centre; re-placing everything for the current rotation
+     * keeps the state/hint/caption exactly where they belong. The state
+     * label is full-width now, so this is belt-and-braces for it. */
+    applyUiRotation(currentRotationDeg());
 }
 
 void MuseUi::frameTick()
@@ -2020,6 +2031,12 @@ void MuseUi::updateOrientation()
     ESP_LOGI(TAG, "auto-rotate: %d -> %d (ax %.2f ay %.2f) MADCTL 0x%02x", current, quant, ax, ay, madctl);
 }
 
+int MuseUi::currentRotationDeg() const
+{
+    lv_display_t *disp = lv_display_get_default();
+    return disp ? (int)lv_display_get_rotation(disp) * 90 : 0;
+}
+
 /* Rotate the UI for a display rotation (build #60). The panel cannot
  * transpose, so 90/270 are done here on the host; 0/180 are the panel
  * flip and need no software rotation.
@@ -2039,7 +2056,7 @@ void MuseUi::updateOrientation()
  *    rotation direction defined by LVGL is opposite to the drawing
  *    angle"): display 90 -> drawing 270, display 270 -> drawing 90.
  *    The transform alone does not move a label, so the off-centre ones
- *    are also REPOSITIONED (build #61): each label's centre is rotated
+ *    are also REPOSITIONED (build #61, fixed #62): each label's centre is rotated
  *    around the screen centre by the display rotation, the same mapping
  *    as the gear below. The caption scrim moves with the caption and
  *    swaps w/h so it still covers the rotated text. The avatar is left
@@ -2078,45 +2095,33 @@ void MuseUi::applyUiRotation(int deg)
     rotate_label(_hint_label);
     rotate_label(_text_label);
     rotate_label(_avatar);
-    /* Build #61: reposition the off-centre labels. The glyph transform
+    /* Build #62: reposition the off-centre labels. The glyph transform
      * above only spins each label's glyphs around its own centre — it
-     * never moves the label. The state label sits at top-centre (233, 50),
-     * 183 px above the screen centre, so at 90 deg it stayed at the
-     * physical top edge, which the user sees on the right side. Each
-     * label's CENTRE is rotated around the screen centre by the display
-     * rotation, using the same mapping as the gear below (LVGL ROTATION_90
-     * matrix: (x, y) -> (y, H-1-x)). 0/180 restore the home position
-     * (180 is the panel flip, the host does not move anything). */
+     * never moves the label. The state label sits at top-centre (233, 49),
+     * the hint at bottom-centre (233, 451), the caption at (233, 233 +
+     * _caption_top + _cap_box_h/2); at 90/270 each label's CENTRE is
+     * rotated around the screen centre by the display rotation, using the
+     * same mapping as the gear below (LVGL ROTATION_90 matrix:
+     * (x, y) -> (y, H-1-x)). 0/180 restore the home position (180 is the
+     * panel flip, the host does not move anything).
+     *
+     * ROOT CAUSE of the #61 centred label (verified against the LVGL
+     * source, lv_obj_pos.c lv_obj_refr_pos): lv_obj_set_pos sets the
+     * style X/Y, which LVGL treats as OFFSETS from the stored alignment
+     * anchor — not absolute coordinates. The labels were created with
+     * lv_obj_align(TOP_MID / CENTER), so they kept that alignment, and
+     * place_centre's "absolute" top-left got the anchor added on top
+     * (TOP_MID adds pw/2 - w/2 to x; CENTER adds it to x and ph/2 - h/2
+     * to y). At 90 deg the state label landed at centre (218, 233) — the
+     * middle of the screen, on the avatar's face — and the caption landed
+     * at (479, 428), off-screen down-right, which reads as "too far to
+     * the bottom/left" in the user's view. The gear worked because a fresh
+     * lv_obj_create has the default TOP_LEFT anchor, for which set_pos IS
+     * absolute. The fix: place_centre forces the TOP_LEFT anchor first,
+     * and the home centres are constants (kStateCY/kHintCY; caption from
+     * _caption_top/_cap_box_h), never read back from the objects. */
     const int rcx = kScreenPx / 2, rcy = kScreenPx / 2;
-    if (!_ui_home_captured) {
-        /* Elements are at home: nothing has moved them before the first
-         * applyUiRotation() call. The home x is the screen centre for
-         * every label (TOP_MID / CENTER alignment); the home y is read
-         * live (label heights do not change with text). */
-        bool all = true;
-        if (_state_label) {
-            _home_state_cy = lv_obj_get_y(_state_label) + lv_obj_get_height(_state_label) / 2;
-        } else {
-            all = false;
-        }
-        if (_hint_label) {
-            _home_hint_cy = lv_obj_get_y(_hint_label) + lv_obj_get_height(_hint_label) / 2;
-        } else {
-            all = false;
-        }
-        if (_caption) {
-            _home_cap_cy = lv_obj_get_y(_caption) + lv_obj_get_height(_caption) / 2;
-        } else {
-            all = false;
-        }
-        if (_caption_scrim) {
-            _home_scrim_w = lv_obj_get_width(_caption_scrim);
-            _home_scrim_h = lv_obj_get_height(_caption_scrim);
-        } else {
-            all = false;
-        }
-        _ui_home_captured = all;
-    }
+    const int cap_cy = rcy + _caption_top + _cap_box_h / 2;   /* caption/scrim home centre y */
     auto rotate_pt = [rcx, rcy](int gx, int gy, int d, int &nx, int &ny) {
         if (d == 90) {
             nx = rcx + (gy - rcy);
@@ -2133,24 +2138,33 @@ void MuseUi::applyUiRotation(int deg)
         if (!obj) {
             return;
         }
+        /* Force the TOP_LEFT anchor before set_pos: with any other stored
+         * alignment, set_pos is an offset from the anchor, not an absolute
+         * position (the #61 bug — see the comment above). TOP_LEFT makes
+         * set_pos absolute, so the centre lands exactly at (ncx, ncy). */
+        lv_obj_set_align(obj, LV_ALIGN_TOP_LEFT);
         lv_obj_set_pos(obj, ncx - lv_obj_get_width(obj) / 2, ncy - lv_obj_get_height(obj) / 2);
     };
     const int hd = host_rot ? deg : 0;   /* 0/180: home (180 is the panel flip) */
     int nx, ny;
-    rotate_pt(rcx, _home_state_cy, hd, nx, ny);
+    rotate_pt(rcx, kStateCY, hd, nx, ny);
     place_centre(_state_label, nx, ny);
-    rotate_pt(rcx, _home_hint_cy, hd, nx, ny);
+    rotate_pt(rcx, kHintCY, hd, nx, ny);
     place_centre(_hint_label, nx, ny);
-    rotate_pt(rcx, _home_cap_cy, hd, nx, ny);
-    if (_caption_scrim) {
-        if (host_rot) {
-            lv_obj_set_size(_caption_scrim, _home_scrim_h, _home_scrim_w);
-        } else {
-            lv_obj_set_size(_caption_scrim, _home_scrim_w, _home_scrim_h);
+    if (_cap_box_h > 0) {
+        /* The caption and its scrim share the home centre; the scrim
+         * swaps w<->h for 90/270 so it still covers the rotated text. */
+        rotate_pt(rcx, cap_cy, hd, nx, ny);
+        if (_caption_scrim) {
+            if (host_rot) {
+                lv_obj_set_size(_caption_scrim, _cap_box_h + 8, kCaptionWidthPx + 16);
+            } else {
+                lv_obj_set_size(_caption_scrim, kCaptionWidthPx + 16, _cap_box_h + 8);
+            }
         }
+        place_centre(_caption_scrim, nx, ny);
+        place_centre(_caption, nx, ny);
     }
-    place_centre(_caption_scrim, nx, ny);
-    place_centre(_caption, nx, ny);
     if (_gear) {
         if (host_rot) {
             /* Reposition the button (no transform on it): rotate its

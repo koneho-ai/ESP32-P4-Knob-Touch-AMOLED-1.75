@@ -216,6 +216,13 @@ private:
     static constexpr int kStateY = 40;
     static constexpr int kHintY = 442;
     static constexpr int kHintW = 200;
+    // Single-line label height: Montserrat 16 line height is 18
+    // (lv_font_montserrat_16.c). The state/hint labels are fixed to this
+    // height, so their home centres are constants (below), never read
+    // back from the objects.
+    static constexpr int kLabelH = 18;
+    static constexpr int kStateCY = kStateY + kLabelH / 2;   // 49
+    static constexpr int kHintCY = kHintY + kLabelH / 2;     // 451
     // Settings gear: 40x40 at top-right, centred (335, 60) — inside the
     // ring (outer corner 228 px from the centre, ring radius 229) and
     // clear of the centred state label.
@@ -279,6 +286,8 @@ private:
      * property, labels by style transform, gear by repositioning.
      * See the implementation comment in MuseUi.cpp. */
     void applyUiRotation(int deg);
+    /* The display rotation flag, in degrees (0/90/180/270). */
+    int currentRotationDeg() const;
     /* Show the caption scrim only while video is on and a caption shows. */
     void updateCaptionScrim();
     void setMeterVisible(bool visible);
@@ -398,19 +407,15 @@ private:
     int _orient_pending = -1;               /* candidate rotation (0/90/180/270), -1 = none */
     int64_t _orient_pending_since_us = 0;   /* when the candidate first appeared */
     int64_t _orient_last_diag_us = 0;       /* last 1 Hz orient diagnostic */
-    /* Build #61: home centres of the off-centre labels, for applyUiRotation.
-     * The labels are horizontally centred by construction (TOP_MID / CENTER
-     * alignment), so the home x is always the screen centre; only the home
-     * y is stored (label heights do not change with text). The caption
-     * scrim shares the caption's home centre; its home size is stored so
-     * it can be swapped (w<->h) for the 90/270 host rotation. Captured
-     * lazily on the first applyUiRotation() call; reset in destroyView. */
-    bool _ui_home_captured = false;
-    int _home_state_cy = 0;
-    int _home_hint_cy = 0;
-    int _home_cap_cy = 0;
-    int _home_scrim_w = 0;
-    int _home_scrim_h = 0;
+    /* Build #62: caption box height, set in createView. The caption and
+     * its scrim share the home centre (screen-centre x, 233 +
+     * _caption_top + _cap_box_h/2 y). The state/hint home centres are
+     * the compile-time constants kStateCY/kHintCY — never read back from
+     * the objects. Build #61 read them live and fed them to a
+     * place_centre that was offset by the stored alignment anyway, which
+     * put the status text in the middle of the screen and the caption
+     * off-screen down-right. */
+    int _cap_box_h = 0;
     bool _imu_started = false;
     char _speaking_clip[32] = "speaking";
     char _idle_clip[32] = "gentle";   /* current idle clip (random pool) */
