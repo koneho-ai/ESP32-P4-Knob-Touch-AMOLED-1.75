@@ -123,6 +123,18 @@ public:
      * onDisplayRotationChanged and after (re)creating the view, so
      * the UI matches the current rotation when the app comes up. */
     void applyDisplayRotation(int deg);
+    /* Pause/resume the 40 ms frame tick (build #69): the video avatar
+     * (and the ring/meter/shake polls) run on the UI's own _tick
+     * timer, NOT on MuseApp::_ui_timer, which only refreshes the
+     * text. Manager::processAppRun pauses the app being switched
+     * away from, and MuseApp::pause() paused only _ui_timer — so
+     * the avatar kept decoding behind the app in front (the
+     * app.open-to-Calculator switch on build #68: Calculator up,
+     * MVAV perf lines still flowing). MuseApp::pause() calls this
+     * with true and resume() with false. LVGL task only, like
+     * applyDisplayRotation — no display lock taken. No-op when the
+     * view is down (_tick is null). */
+    void setTickPaused(bool paused);
 
     void setNetworkReady(bool ready);
     void setStatus(const char *status);

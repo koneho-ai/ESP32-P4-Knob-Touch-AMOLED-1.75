@@ -607,6 +607,14 @@ bool MuseApp::pause()
     if (_ui_timer) {
         lv_timer_pause(_ui_timer);
     }
+    /* The video runs on the UI's own 40 ms tick, not on _ui_timer
+     * (which only refreshes the text) — pause it too, or the avatar
+     * keeps decoding behind the app in front (build #69: the
+     * app.open-to-Calculator switch left MVAV perf lines flowing
+     * with the Calculator on screen). */
+    if (_ui) {
+        _ui->setTickPaused(true);
+    }
     return true;
 }
 
@@ -627,6 +635,12 @@ bool MuseApp::resume()
     pwr_button_service_attach(pwrButtonCallback, this);
     if (_ui_timer) {
         lv_timer_resume(_ui_timer);
+    }
+    /* Resume the frame tick paused by pause() (build #69) — a fresh
+     * view from createUi() above already runs, so resuming a running
+     * timer is a no-op there. */
+    if (_ui) {
+        _ui->setTickPaused(false);
     }
     updateNetworkState();
     ControlEvent event = {};
