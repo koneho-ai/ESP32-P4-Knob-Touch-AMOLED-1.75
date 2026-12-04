@@ -91,10 +91,17 @@ inline uint8_t madctl_for_rotation(int deg)
 
 /* The LVGL drawing angle for a display rotation: the rotation
  * direction LVGL defines is opposite to the drawing angle, so
- * display 90 -> drawing 270, display 270 -> drawing 90. */
+ * display 90 -> drawing 270, display 270 -> drawing 90. 0/180
+ * return 0: the panel flip (MADCTL 0x00 / 0xC0) already
+ * compensates the board's physical rotation, so a glyph rotation
+ * at 180 would double-rotate the glyphs (glyph 180 + panel 180 +
+ * board 180 = 540 = 180, upside down — build #72, confirmed
+ * from the user's photos: the status bar, which has no glyph
+ * rotation, is upright at 180 while the labels are upside down).
+ * Only consumed by rotate_label (MacroPad gates it the same way). */
 inline int drawing_angle(int deg)
 {
-    return (360 - deg) % 360;
+    return (deg == 90 || deg == 270) ? (360 - deg) % 360 : 0;
 }
 
 /* Spin a label's glyphs around its own centre by the display
