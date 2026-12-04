@@ -473,21 +473,34 @@ bool MuseUi::create(
      * gone; these lines replace it. The lines are plain lv_line
      * objects at (0,0) with no size of their own — set_points sizes
      * them to the points' bounding box — and the points are absolute
-     * screen coordinates, recomputed every tick in updateVoiceRing
-     * (with the display rotation baked in via rotate_point). Hidden
-     * until the user is talking. Rounded joins keep the 64-segment
-     * polygon smooth.
+     * screen coordinates, recomputed in updateVoiceRing (with the
+     * display rotation baked in via rotate_point). Hidden until the
+     * user is talking.
+     *
+     * Build #75: the polygon is 16 short segment objects per line,
+     * not 2 full-screen ones. A full-screen lv_line invalidates the
+     * whole 466x466 area on every set_points (old box + new box), so
+     * #74 forced LVGL to redraw the video image behind the ring every
+     * 40 ms tick, and draw_line_skew rebuilt its masks for all 128
+     * segments in every draw-buffer chunk — the LVGL task saturated
+     * and the video jittered. A segment covers 4 polygon points plus
+     * the shared joint (5 points, ~85x55 px), so a set_points
+     * invalidates only that segment's patch. Rounded ends are off:
+     * the shared joints keep the polygon continuous, and the 2
+     * circles per segment per chunk were pure overhead.
      */
-    _voice_ring_line = lv_line_create(_root);
-    lv_obj_set_style_line_width(_voice_ring_line, kSpecLineWidthPx, LV_PART_MAIN);
-    lv_obj_set_style_line_color(_voice_ring_line, lv_color_hex(muse_pixel_accent(_avatar_mode)), LV_PART_MAIN);
-    lv_obj_set_style_line_rounded(_voice_ring_line, true, LV_PART_MAIN);
-    lv_obj_add_flag(_voice_ring_line, LV_OBJ_FLAG_HIDDEN);
-    _voice_ring_peak = lv_line_create(_root);
-    lv_obj_set_style_line_width(_voice_ring_peak, kSpecPeakWidthPx, LV_PART_MAIN);
-    lv_obj_set_style_line_color(_voice_ring_peak, lv_color_hex(muse_pixel_accent(_avatar_mode)), LV_PART_MAIN);
-    lv_obj_set_style_line_rounded(_voice_ring_peak, true, LV_PART_MAIN);
-    lv_obj_add_flag(_voice_ring_peak, LV_OBJ_FLAG_HIDDEN);
+    for (int i = 0; i < kSpecSegs; i++) {
+        _voice_ring_seg[i] = lv_line_create(_root);
+        lv_obj_set_style_line_width(_voice_ring_seg[i], kSpecLineWidthPx, LV_PART_MAIN);
+        lv_obj_set_style_line_color(_voice_ring_seg[i], lv_color_hex(muse_pixel_accent(_avatar_mode)), LV_PART_MAIN);
+        lv_obj_set_style_line_rounded(_voice_ring_seg[i], false, LV_PART_MAIN);
+        lv_obj_add_flag(_voice_ring_seg[i], LV_OBJ_FLAG_HIDDEN);
+        _voice_ring_peak_seg[i] = lv_line_create(_root);
+        lv_obj_set_style_line_width(_voice_ring_peak_seg[i], kSpecPeakWidthPx, LV_PART_MAIN);
+        lv_obj_set_style_line_color(_voice_ring_peak_seg[i], lv_color_hex(muse_pixel_accent(_avatar_mode)), LV_PART_MAIN);
+        lv_obj_set_style_line_rounded(_voice_ring_peak_seg[i], false, LV_PART_MAIN);
+        lv_obj_add_flag(_voice_ring_peak_seg[i], LV_OBJ_FLAG_HIDDEN);
+    }
     _voice_ring_visible = false;
 
     /*
@@ -521,8 +534,10 @@ bool MuseUi::create(
     lv_obj_add_event_cb(_avatar, avatarTapCallback, LV_EVENT_SHORT_CLICKED, this);
     // The canvas's black corners reach the bezel; keep the ring on top.
     lv_obj_move_foreground(_ring);
-    lv_obj_move_foreground(_voice_ring_line);
-    lv_obj_move_foreground(_voice_ring_peak);
+    for (int i = 0; i < kSpecSegs; i++) {
+        lv_obj_move_foreground(_voice_ring_seg[i]);
+        lv_obj_move_foreground(_voice_ring_peak_seg[i]);
+    }
 
     // The state name at the top, in the mode's accent. The SDK uses
     // unscii_16; the factory LVGL has no Unscii, Montserrat 16 is the
@@ -753,8 +768,10 @@ void MuseUi::destroyView()
         _root = nullptr;
     }
     _ring = nullptr;
-    _voice_ring_line = nullptr;
-    _voice_ring_peak = nullptr;
+    for (int i = 0; i < kSpecSegs; i++) {
+        _voice_ring_seg[i] = nullptr;
+        _voice_ring_peak_seg[i] = nullptr;
+    }
     _notify_ring = nullptr;
     _notify_tint = nullptr;
     _notify_flash_timer = nullptr;
@@ -1472,14 +1489,17 @@ void MuseUi::applyMode()
     lv_obj_set_style_arc_color(_ring, lv_color_hex(accent), LV_PART_INDICATOR);
     /* The voice ring takes it too (build #74): the main line in the
      * accent, the peak line in the same accent dimmed halfway toward
-     * black (Halo's dim peak line). */
-    if (_voice_ring_line) {
-        lv_obj_set_style_line_color(_voice_ring_line, lv_color_hex(accent), LV_PART_MAIN);
-    }
-    if (_voice_ring_peak) {
-        lv_obj_set_style_line_color(_voice_ring_peak,
-                                    lv_color_mix(lv_color_hex(accent), lv_color_black(), 128),
-                                    LV_PART_MAIN);
+     * black (Halo's dim peak line). Build #75: one object per segment,
+     * so the colour is set on all of them. */
+    for (int i = 0; i < kSpecSegs; i++) {
+        if (_voice_ring_seg[i]) {
+            lv_obj_set_style_line_color(_voice_ring_seg[i], lv_color_hex(accent), LV_PART_MAIN);
+        }
+        if (_voice_ring_peak_seg[i]) {
+            lv_obj_set_style_line_color(_voice_ring_peak_seg[i],
+                                        lv_color_mix(lv_color_hex(accent), lv_color_black(), 128),
+                                        LV_PART_MAIN);
+        }
     }
     _shown_accent = accent;
 }
@@ -1667,12 +1687,23 @@ void MuseUi::updateVoiceRing()
      * the ring is left/right symmetric. The points are computed in
      * home orientation and rotated with the display rotation
      * (rotate_point, the same mapping the gear uses), so the ring
-     * follows rotation like the rest of the UI. Only set_points when
-     * the points actually changed, so a settled ring costs no redraw.
-     * The scalar _level_smooth path is untouched — the procedural
-     * avatar still reads it (pose.level) — and with no FFT data yet
-     * the bands are all -90 dB, i.e. the ring rests flat at the edge,
-     * which is the correct silence shape. */
+     * follows rotation like the rest of the UI. The scalar
+     * _level_smooth path is untouched — the procedural avatar still
+     * reads it (pose.level) — and with no FFT data yet the bands are
+     * all -90 dB, i.e. the ring rests flat at the edge, which is the
+     * correct silence shape.
+     *
+     * Build #75: the #74 ring jittered the whole screen. Two
+     * full-screen lv_line objects invalidated 466x466 on every
+     * set_points (old box + new box), so LVGL redrew the video image
+     * behind the ring every 40 ms tick, and draw_line_skew rebuilt
+     * its 4 masks for all 128 segments in every draw-buffer chunk.
+     * Now the polygon is 16 short segment objects per line: a
+     * set_points invalidates only that segment's ~85x55 px patch of
+     * video, and each segment is drawn in the 1-2 chunks it touches.
+     * Points are recomputed every other tick (80 ms) and a segment is
+     * only re-set when a point moved by at least the deadband, so a
+     * steady voice costs almost no redraw. */
     const bool show = _avatar_mode == MUSE_MODE_LISTENING;
     setVoiceRingVisible(show);
     if (!show) {
@@ -1680,13 +1711,15 @@ void MuseUi::updateVoiceRing()
     }
     const uint32_t accent = muse_pixel_accent(_avatar_mode);
     if (accent != _shown_accent) {
-        if (_voice_ring_line) {
-            lv_obj_set_style_line_color(_voice_ring_line, lv_color_hex(accent), LV_PART_MAIN);
-        }
-        if (_voice_ring_peak) {
-            lv_obj_set_style_line_color(_voice_ring_peak,
-                                        lv_color_mix(lv_color_hex(accent), lv_color_black(), 128),
-                                        LV_PART_MAIN);
+        for (int i = 0; i < kSpecSegs; i++) {
+            if (_voice_ring_seg[i]) {
+                lv_obj_set_style_line_color(_voice_ring_seg[i], lv_color_hex(accent), LV_PART_MAIN);
+            }
+            if (_voice_ring_peak_seg[i]) {
+                lv_obj_set_style_line_color(_voice_ring_peak_seg[i],
+                                            lv_color_mix(lv_color_hex(accent), lv_color_black(), 128),
+                                            LV_PART_MAIN);
+            }
         }
         _shown_accent = accent;
     }
@@ -1703,6 +1736,13 @@ void MuseUi::updateVoiceRing()
         } else {
             peak = fmaxf(0.0f, peak - (0.003f + peak * 0.008f));
         }
+    }
+    /* Points only every other tick (80 ms): the easing above runs
+     * every tick so the levels stay fresh, but the set_points — and
+     * with them the video redraw under the ring — happen half as
+     * often. */
+    if ((_voice_ring_tick++ % kSpecUpdateEvery) != 0) {
+        return;
     }
     const int cx = kScreenPx / 2;
     const int cy = kScreenPx / 2;
@@ -1730,26 +1770,49 @@ void MuseUi::updateVoiceRing()
     }
     pts[kSpecPoints] = pts[0];   /* close the polygon */
     peak_pts[kSpecPoints] = peak_pts[0];
-    if (_voice_ring_line &&
-            memcmp(pts, _spec_pts, sizeof(pts)) != 0) {
-        memcpy(_spec_pts, pts, sizeof(pts));
-        lv_line_set_points(_voice_ring_line, _spec_pts, kSpecPoints + 1);
-    }
-    if (_voice_ring_peak &&
-            memcmp(peak_pts, _spec_peak_pts, sizeof(peak_pts)) != 0) {
-        memcpy(_spec_peak_pts, peak_pts, sizeof(peak_pts));
-        lv_line_set_points(_voice_ring_peak, _spec_peak_pts, kSpecPoints + 1);
+    /* Per segment: 4 polygon points plus the shared joint with the
+     * next segment (segment 15's joint is point 0, closing the ring).
+     * Re-set only a segment whose points moved by at least the
+     * deadband — a sub-pixel ease step is invisible under a 6 px line,
+     * and skipping it skips that patch's video redraw too. */
+    for (int s = 0; s < kSpecSegs; s++) {
+        const int base = s * (kSpecPoints / kSpecSegs);   /* 4 points per segment */
+        auto seg_changed = [&](const lv_point_precise_t *fresh,
+                               lv_point_precise_t *stored) {
+            int32_t max_move = 0;
+            for (int j = 0; j < kSpecSegPts; j++) {
+                const lv_point_precise_t &f = fresh[base + j];
+                const lv_point_precise_t &o = stored[j];
+                max_move = LV_MAX(max_move, (int32_t)LV_ABS(f.x - o.x));
+                max_move = LV_MAX(max_move, (int32_t)LV_ABS(f.y - o.y));
+            }
+            if (max_move < kSpecSegDeadbandPx) {
+                return false;
+            }
+            for (int j = 0; j < kSpecSegPts; j++) {
+                stored[j] = fresh[base + j];
+            }
+            return true;
+        };
+        if (_voice_ring_seg[s] && seg_changed(pts, _spec_seg_pts[s])) {
+            lv_line_set_points(_voice_ring_seg[s], _spec_seg_pts[s], kSpecSegPts);
+        }
+        if (_voice_ring_peak_seg[s] && seg_changed(peak_pts, _spec_seg_peak_pts[s])) {
+            lv_line_set_points(_voice_ring_peak_seg[s], _spec_seg_peak_pts[s], kSpecSegPts);
+        }
     }
 }
 
 void MuseUi::setVoiceRingVisible(bool visible)
 {
-    if (visible == _voice_ring_visible || !_voice_ring_line) {
+    if (visible == _voice_ring_visible || !_voice_ring_seg[0]) {
         return;
     }
     _voice_ring_visible = visible;
-    setHidden(_voice_ring_line, !visible);
-    setHidden(_voice_ring_peak, !visible);
+    for (int i = 0; i < kSpecSegs; i++) {
+        setHidden(_voice_ring_seg[i], !visible);
+        setHidden(_voice_ring_peak_seg[i], !visible);
+    }
     if (!visible) {
         // Rest flat at the edge (and re-apply the colour) on the next
         // show: zero the eased levels so the ring grows from silence
@@ -2261,12 +2324,12 @@ void MuseUi::applyDisplayRotation(int deg)
  *    the old centre rotated around the screen centre by the display
  *    rotation (LVGL ROTATION_90 matrix: (x, y) -> (y, H-1-x)).
  *  - voice ring (build #74): a polygon whose points are recomputed
- *    every tick in updateVoiceRing with the display rotation baked in
- *    (rotate_point), so it follows rotation on its own — nothing to do
- *    here. (It replaced the 14-square level meter, whose segments used
- *    to be repositioned here, and the #73 uniform arc, whose rotation
- *    property was kept in step with the other rings; the meter is gone
- *    and the polygon needs no arc property.)
+ *    every other tick in updateVoiceRing with the display rotation
+ *    baked in (rotate_point), so it follows rotation on its own —
+ *    nothing to do here. (It replaced the 14-square level meter, whose
+ *    segments used to be repositioned here, and the #73 uniform arc,
+ *    whose rotation property was kept in step with the other rings;
+ *    the meter is gone and the polygon needs no arc property.)
  * The QR canvas is not rotated (a QR code scans at any rotation). */
 void MuseUi::applyUiRotation(int deg)
 {

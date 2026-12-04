@@ -268,7 +268,9 @@ void MuseApp::feedSpectrum(const int16_t *mono, size_t frames)
         if (_spec_accum < kSpecFftN) {
             break;
         }
-        // Window is full: FFT it, then slide by one hop (50% overlap).
+        // Window is full: FFT it, then slide by one hop (build #75:
+        // the hop is the full window, so this starts a fresh window
+        // instead of overlapping by half).
         dsps_mul_f32(_spec_history, _spec_window, _spec_audio, kSpecFftN, 1, 1, 1);
         for (int i = 0; i < kSpecFftN; i++) {
             _spec_fft[2 * i] = _spec_audio[i];

@@ -262,6 +262,27 @@ private:
     static constexpr int kSpecAmpPx = 50;     // max inward travel, px
     static constexpr int kSpecLineWidthPx = 6;
     static constexpr int kSpecPeakWidthPx = 2;
+    /* Voice-ring cost (build #75): the #74 ring was two lv_line objects
+     * spanning the full screen, and every set_points invalidated the
+     * whole 466x466 area twice (old box + new box), forcing LVGL to
+     * redraw the video image behind it every 40 ms tick — on top of the
+     * video's own per-frame invalidation — while draw_line_skew rebuilt
+     * 4 masks per segment, per draw-buffer chunk, plus 2 rounded-end
+     * circles per segment. The LVGL task saturated and the video
+     * jittered. So the polygon is split into 16 short segment objects
+     * (4 polygon points each, plus the shared joint = 5 points): a
+     * segment's bounding box is ~85x55 px, so a set_points invalidates
+     * only that segment's patch of video, and each segment is drawn in
+     * the 1-2 chunks it touches instead of all of them. Points are
+     * recomputed every other tick (80 ms — still lively for speech)
+     * and a segment is only re-set when a point moved by at least
+     * kSpecSegDeadbandPx, so a steady voice costs almost no redraw.
+     * Rounded ends are OFF (the shared joints make the polygon look
+     * continuous without the 2 circles per segment per chunk). */
+    static constexpr int kSpecSegs = 16;      // segments per ring line
+    static constexpr int kSpecSegPts = 5;     // points per segment (shared joints)
+    static constexpr int kSpecSegDeadbandPx = 2;   // min point move to re-set a segment
+    static constexpr int kSpecUpdateEvery = 2;     // recompute points every 2nd tick (80 ms)
     static constexpr int kCaptionLineSpace = 2;
     static constexpr int kArtBlankRows = 3;       // the art never reaches the grid's bottom rows
     static constexpr int kStateY = 40;
@@ -365,9 +386,12 @@ private:
 
     lv_obj_t *_root = nullptr;
     lv_obj_t *_ring = nullptr;
-    lv_obj_t *_voice_ring_line = nullptr;  // voice ring (build #74): the
-    lv_obj_t *_voice_ring_peak = nullptr;   // per-band spectrum polygon
-                                            // (main line + peak-hold line)
+    lv_obj_t *_voice_ring_seg[kSpecSegs] = {};       // voice ring (build #74):
+    lv_obj_t *_voice_ring_peak_seg[kSpecSegs] = {};  // per-band spectrum
+                                                     // polygon, split into
+                                                     // 16 short segments
+                                                     // (build #75, see the
+                                                     // kSpecSegs comment)
     lv_obj_t *_avatar = nullptr;
     lv_obj_t *_video_bg = nullptr;   // full-screen video background (bottom layer)
     lv_obj_t *_caption_scrim = nullptr;   // dark scrim behind the caption, video only
@@ -426,14 +450,18 @@ private:
     float _level_smooth = 0;
     /* Voice-ring spectrum (build #74): latest band dB from setSpectrum
      * (LVGL task only), eased per-band levels + slowly falling peaks
-     * (updateVoiceRing), and the polygon points (last = first, closing
-     * the ring). updateVoiceRing only calls set_points when the points
-     * actually changed, so a settled ring costs no redraw. */
+     * (updateVoiceRing), and the polygon points per segment (build #75:
+     * the ring is 16 short lv_line objects; each holds its own 5
+     * points, lv_line keeps the pointer, so these arrays are the
+     * objects' point storage). updateVoiceRing only calls set_points
+     * on a segment whose points moved by at least the deadband, so a
+     * settled ring costs no redraw. */
     float _spec_db[kSpecBands] = {};
     float _spec_level[kSpecBands] = {};
     float _spec_peak[kSpecBands] = {};
-    lv_point_precise_t _spec_pts[kSpecPoints + 1] = {};
-    lv_point_precise_t _spec_peak_pts[kSpecPoints + 1] = {};
+    lv_point_precise_t _spec_seg_pts[kSpecSegs][kSpecSegPts] = {};
+    lv_point_precise_t _spec_seg_peak_pts[kSpecSegs][kSpecSegPts] = {};
+    uint32_t _voice_ring_tick = 0;   // frameTick count, for the 80 ms update gate
     float _progress = 0;
     int _ring_value = -1;
     uint32_t _shown_accent = 0;   /* the voice ring's colour now */

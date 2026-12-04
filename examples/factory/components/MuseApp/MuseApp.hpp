@@ -253,14 +253,18 @@ private:
     // each call feedSpectrum() with the mono samples they just mixed;
     // only one of them runs at a time (the turn tasks idle during a
     // call), so the history is single-feeder by design. The FFT runs
-    // inline in the feeder every hop (512 new samples, ~21 ms at
-    // 24 kHz) and publishes band levels in dB; refreshUi copies them
-    // to the UI under _spec_mutex. The UI eases them per band (fast
-    // attack, slow release) and draws the ring. Mirrors SpecAnalyzer's
-    // pipeline (1024-point ESP-DSP FFT, Hann window, log-spaced bands)
-    // at 24 kHz instead of 16 kHz, with 32 bands instead of 64.
+    // inline in the feeder every hop and publishes band levels in dB;
+    // refreshUi copies them to the UI under _spec_mutex. The UI eases
+    // them per band (fast attack, slow release) and draws the ring.
+    // Mirrors SpecAnalyzer's pipeline (1024-point ESP-DSP FFT, Hann
+    // window, log-spaced bands) at 24 kHz instead of 16 kHz, with 32
+    // bands instead of 64. Build #75: the hop is the full window
+    // (1024 new samples, ~43 ms) instead of 512 — the ring only
+    // recomputes its points every 80 ms, so a 43 ms FFT cadence is
+    // still ~2 fresh FFTs per ring update, and the FFT (plus its
+    // 512 log10f calls) runs half as often in the audio task.
     static constexpr int kSpecFftN = 1024;    // FFT window, ~43 ms at 24 kHz
-    static constexpr int kSpecFftHop = 512;   // New samples per FFT
+    static constexpr int kSpecFftHop = 1024;  // New samples per FFT (build #75)
     static constexpr int kSpecBands = 32;     // Log-spaced frequency bands
     __attribute__((aligned(16))) float _spec_history[kSpecFftN] = {};
     __attribute__((aligned(16))) float _spec_window[kSpecFftN] = {};
