@@ -673,6 +673,18 @@ void MuseUi::destroy()
     destroyView();
 }
 
+void MuseUi::setTickPaused(bool paused)
+{
+    if (!_tick) {
+        return;
+    }
+    if (paused) {
+        lv_timer_pause(_tick);
+    } else {
+        lv_timer_resume(_tick);
+    }
+}
+
 void MuseUi::destroyView()
 {
     if (_tick) {
