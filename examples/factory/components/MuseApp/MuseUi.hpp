@@ -21,11 +21,11 @@ namespace esp_brookesia::apps {
 
 /**
  * The Muse page for the round screen: the SDK's animated avatar face in the
- * middle, a 458 px progress ring around the bezel, a Halo-style voice ring
- * at the edge that contracts inward while the user speaks (a turn or a
- * call), the state name at the top, and a 3-line caption box at the bottom.
- * While a reply (or the user transcript) shows, the avatar shrinks to
- * 256 px to make room, as the SDK's heard-answer layout does.
+ * middle, a 458 px progress ring around the bezel, a 14-segment mic level
+ * meter under the avatar while listening, the state name at the top, and a
+ * 3-line caption box at the bottom. While a reply (or the user transcript)
+ * shows, the avatar shrinks to 256 px to make room, as the SDK's
+ * heard-answer layout does.
  *
  * This follows the SDK's full layout (components/muse/muse_ui.c) for the
  * 466 px round boards: the procedural pixel-art avatar (muse_avatar,
@@ -33,10 +33,8 @@ namespace esp_brookesia::apps {
  * scales the 64x64 grid up in 16-row strips, a 40 ms timer builds the pose
  * (mode, level, happiness) and re-renders, and a cell-diff invalidates only
  * the cells that changed. The ring shows phase progress while listening or
- * speaking and a 60-degree spinner while thinking; the voice ring is Halo
- * inverted — a full circle at the screen edge that moves inward with the
- * mic level while listening, instead of expanding outward from the centre
- * the way Spectrum's Halo does.
+ * speaking and a 60-degree spinner while thinking; the meter is a
+ * centre-out VU while listening.
  *
  * Talk is tap-anywhere (the whole page is the button, on SHORT_CLICKED so
  * a long press doesn't talk); a long press on the avatar pets it (the SDK's
@@ -126,7 +124,7 @@ public:
      * the UI matches the current rotation when the app comes up. */
     void applyDisplayRotation(int deg);
     /* Pause/resume the 40 ms frame tick (build #69): the video avatar
-     * (and the ring/voice-ring/shake polls) run on the UI's own _tick
+     * (and the ring/meter/shake polls) run on the UI's own _tick
      * timer, NOT on MuseApp::_ui_timer, which only refreshes the
      * text. Manager::processAppRun pauses the app being switched
      * away from, and MuseApp::pause() paused only _ui_timer — so
@@ -148,11 +146,6 @@ public:
     void showVolume(int volume);
     /* Loudness of the voice heard or spoken, 0 to 1 */
     void setLevel(float level);
-    /* Per-band spectrum levels for the voice ring (build #74): band dB
-     * in [-90, 0], kSpecBands entries, from MuseApp's FFT. The UI eases
-     * them per band in updateVoiceRing. */
-    static constexpr int kSpecBands = 32;   // must match MuseApp::kSpecBands
-    void setSpectrum(const float *band_db, int count);
     /* Phase progress, 0 to 1: recording length while listening, reply
      * playback while speaking. Drives the ring. */
     void setProgress(float progress);
@@ -247,42 +240,9 @@ private:
     static constexpr int kCanvasPx = 320;         // full-size avatar (64 cells x 5)
     static constexpr int kRingPx = 458;           // screen - 8
     static constexpr int kRingRange = 1000;
-    /* Voice ring (build #74): Spectrum's Halo, inverted AND per-band —
-     * a closed polygon, one point per band around the circle, each
-     * point's radius = edge - level[band] * amp. Loud frequencies dent
-     * the ring inward at that angle; quiet ones leave it at the edge,
-     * so the ring is visibly wavy and reactive, never a static circle.
-     * 32 bands mirrored to 64 points around the circle (Halo's layout:
-     * band k on the first half, mirrored on the second), plus a closing
-     * point. Rest radius 220 px (440 diameter, just inside the 458 px
-     * progress ring's track); max inward travel 50 px (radius 170),
-     * still outside the 320 px avatar (radius 160). */
-    static constexpr int kSpecPoints = 64;    // 2 * kSpecBands, mirrored
-    static constexpr int kSpecEdgeR = 220;    // rest radius, px
-    static constexpr int kSpecAmpPx = 50;     // max inward travel, px
-    static constexpr int kSpecLineWidthPx = 6;
-    static constexpr int kSpecPeakWidthPx = 2;
-    /* Voice-ring cost (build #75): the #74 ring was two lv_line objects
-     * spanning the full screen, and every set_points invalidated the
-     * whole 466x466 area twice (old box + new box), forcing LVGL to
-     * redraw the video image behind it every 40 ms tick — on top of the
-     * video's own per-frame invalidation — while draw_line_skew rebuilt
-     * 4 masks per segment, per draw-buffer chunk, plus 2 rounded-end
-     * circles per segment. The LVGL task saturated and the video
-     * jittered. So the polygon is split into 16 short segment objects
-     * (4 polygon points each, plus the shared joint = 5 points): a
-     * segment's bounding box is ~85x55 px, so a set_points invalidates
-     * only that segment's patch of video, and each segment is drawn in
-     * the 1-2 chunks it touches instead of all of them. Points are
-     * recomputed every other tick (80 ms — still lively for speech)
-     * and a segment is only re-set when a point moved by at least
-     * kSpecSegDeadbandPx, so a steady voice costs almost no redraw.
-     * Rounded ends are OFF (the shared joints make the polygon look
-     * continuous without the 2 circles per segment per chunk). */
-    static constexpr int kSpecSegs = 16;      // segments per ring line
-    static constexpr int kSpecSegPts = 5;     // points per segment (shared joints)
-    static constexpr int kSpecSegDeadbandPx = 2;   // min point move to re-set a segment
-    static constexpr int kSpecUpdateEvery = 2;     // recompute points every 2nd tick (80 ms)
+    static constexpr int kMeterSegs = 14;
+    static constexpr int kMeterSegPx = 9;
+    static constexpr int kMeterGapPx = 4;
     static constexpr int kCaptionLineSpace = 2;
     static constexpr int kArtBlankRows = 3;       // the art never reaches the grid's bottom rows
     static constexpr int kStateY = 40;
@@ -307,6 +267,7 @@ private:
     static constexpr float kBootSecs = 1.4f;      // the avatar's wake-up animation
 
     static constexpr uint32_t kColorRingBg = 0x3a3358;   // visible on the black video bg
+    static constexpr uint32_t kColorMeterOff = 0x1d1733;
     static constexpr uint32_t kColorDim = 0x8b84a8;
     static constexpr uint32_t kColorCaption = 0xd8d2ff;
     static constexpr uint32_t kColorHint = 0x7C8598;
@@ -352,10 +313,7 @@ private:
     static void notifyFlashCallback(lv_timer_t *timer);
     static void notifyTimerCallback(lv_timer_t *timer);
     void updateRing(float now);
-    /* Per-band voice ring (build #74): Spectrum's Halo, inverted — a
-     * polygon whose radius follows the mic spectrum while the user is
-     * talking. Called from frameTick like the old meter was. */
-    void updateVoiceRing();
+    void updateMeter();
     /* Shake -> dizzy: poll the IMU and trigger the dizzy clip on a shake. */
     void updateShake();
     /* Rotate the UI for a display rotation (build #60): arcs by
@@ -368,7 +326,8 @@ private:
     int currentRotationDeg() const;
     /* Show the caption scrim only while video is on and a caption shows. */
     void updateCaptionScrim();
-    void setVoiceRingVisible(bool visible);
+    void setMeterVisible(bool visible);
+    void invalidateMeter();
     void moveAvatar(int px, int y);
     void moveAvatarStep(int32_t t);
     void setCanvasPx(int px);
@@ -386,12 +345,6 @@ private:
 
     lv_obj_t *_root = nullptr;
     lv_obj_t *_ring = nullptr;
-    lv_obj_t *_voice_ring_seg[kSpecSegs] = {};       // voice ring (build #74):
-    lv_obj_t *_voice_ring_peak_seg[kSpecSegs] = {};  // per-band spectrum
-                                                     // polygon, split into
-                                                     // 16 short segments
-                                                     // (build #75, see the
-                                                     // kSpecSegs comment)
     lv_obj_t *_avatar = nullptr;
     lv_obj_t *_video_bg = nullptr;   // full-screen video background (bottom layer)
     lv_obj_t *_caption_scrim = nullptr;   // dark scrim behind the caption, video only
@@ -417,6 +370,7 @@ private:
     lv_area_t _image_area = {};
     bool _image_dirty = false;
     bool _view_live = false;   // create() set, destroyView() cleared, under _image_mutex
+    lv_obj_t *_meter[kMeterSegs] = {};
     lv_obj_t *_state_label = nullptr;
     lv_obj_t *_caption = nullptr;
     lv_obj_t *_hint_label = nullptr;
@@ -448,23 +402,10 @@ private:
 
     float _level_target = 0;
     float _level_smooth = 0;
-    /* Voice-ring spectrum (build #74): latest band dB from setSpectrum
-     * (LVGL task only), eased per-band levels + slowly falling peaks
-     * (updateVoiceRing), and the polygon points per segment (build #75:
-     * the ring is 16 short lv_line objects; each holds its own 5
-     * points, lv_line keeps the pointer, so these arrays are the
-     * objects' point storage). updateVoiceRing only calls set_points
-     * on a segment whose points moved by at least the deadband, so a
-     * settled ring costs no redraw. */
-    float _spec_db[kSpecBands] = {};
-    float _spec_level[kSpecBands] = {};
-    float _spec_peak[kSpecBands] = {};
-    lv_point_precise_t _spec_seg_pts[kSpecSegs][kSpecSegPts] = {};
-    lv_point_precise_t _spec_seg_peak_pts[kSpecSegs][kSpecSegPts] = {};
-    uint32_t _voice_ring_tick = 0;   // frameTick count, for the 80 ms update gate
     float _progress = 0;
     int _ring_value = -1;
-    uint32_t _shown_accent = 0;   /* the voice ring's colour now */
+    int _shown_lit = -1;
+    uint32_t _shown_accent = 0;
     int64_t _mode_since_us = 0;
     int64_t _boot_started_us = 0;
     int64_t _boot_until_us = 0;
@@ -478,7 +419,7 @@ private:
     int _heard_y = 0;             // shrunk centre offset
     int _caption_top = 0;         // caption box top, offset from the centre
     bool _caption_shown = false;
-    bool _voice_ring_visible = false;
+    bool _meter_visible = false;
 
     int _move_from_px = 0;        // shrink/grow animation endpoints
     int _move_to_px = 0;
@@ -510,6 +451,11 @@ private:
      * put the status text in the middle of the screen and the caption
      * off-screen down-right. */
     int _cap_box_h = 0;
+    /* Build #65: meter home centre y (absolute), set in createView. The
+     * 14 level-meter segments share this centre y; their home centre x
+     * offsets come from the kMeterSeg* constants, never read back from
+     * the objects (same rule as the caption home centre above). */
+    int _meter_cy = 0;
     bool _imu_started = false;
     char _speaking_clip[32] = "speaking";
     char _idle_clip[32] = "gentle";   /* current idle clip (random pool) */

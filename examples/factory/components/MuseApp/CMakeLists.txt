@@ -20,7 +20,7 @@ set(PROJ_SRCS_CPP
 idf_component_register(
     SRCS ${PROJ_SRCS_C} ${PROJ_SRCS_CPP}
     INCLUDE_DIRS ${PROJ_SRC}
-    REQUIRES brookesia_core app_services Settings MuseBlePairing muse_session muse_vm muse_avatar muse_link muse_wakeword esp_audio_effects VideoPlayer esp_driver_jpeg esp_new_jpeg esp_extractor esp_driver_ppa esp-dsp
+    REQUIRES brookesia_core app_services Settings MuseBlePairing muse_session muse_vm muse_avatar muse_link muse_wakeword esp_audio_effects VideoPlayer esp_driver_jpeg esp_new_jpeg esp_extractor esp_driver_ppa
     PRIV_REQUIRES
         app_fonts
         app_update
