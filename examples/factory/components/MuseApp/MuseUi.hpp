@@ -109,6 +109,11 @@ public:
         void *settings_context = nullptr
     );
     void destroy();
+    /* Restore the unrotated state (build #61): LVGL rotation flag back
+     * to 0, panel MADCTL to 0x00, video and UI back to home. Called when
+     * the Muse app stops being foreground, so other apps get matching
+     * unrotated touch and screen. No-op when already unrotated. */
+    void resetRotation();
 
     void setNetworkReady(bool ready);
     void setStatus(const char *status);
@@ -393,6 +398,19 @@ private:
     int _orient_pending = -1;               /* candidate rotation (0/90/180/270), -1 = none */
     int64_t _orient_pending_since_us = 0;   /* when the candidate first appeared */
     int64_t _orient_last_diag_us = 0;       /* last 1 Hz orient diagnostic */
+    /* Build #61: home centres of the off-centre labels, for applyUiRotation.
+     * The labels are horizontally centred by construction (TOP_MID / CENTER
+     * alignment), so the home x is always the screen centre; only the home
+     * y is stored (label heights do not change with text). The caption
+     * scrim shares the caption's home centre; its home size is stored so
+     * it can be swapped (w<->h) for the 90/270 host rotation. Captured
+     * lazily on the first applyUiRotation() call; reset in destroyView. */
+    bool _ui_home_captured = false;
+    int _home_state_cy = 0;
+    int _home_hint_cy = 0;
+    int _home_cap_cy = 0;
+    int _home_scrim_w = 0;
+    int _home_scrim_h = 0;
     bool _imu_started = false;
     char _speaking_clip[32] = "speaking";
     char _idle_clip[32] = "gentle";   /* current idle clip (random pool) */

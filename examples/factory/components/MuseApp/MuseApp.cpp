@@ -287,6 +287,9 @@ bool MuseApp::back()
     _visible.store(false);
     knob_service_detach(knobCallback, this);
     pwr_button_service_detach(pwrButtonCallback, this);
+    if (_ui) {
+        _ui->resetRotation();   /* leave the display unrotated for the next app */
+    }
     postAppHidden();
     return notifyCoreClosed();
 }
@@ -296,6 +299,9 @@ bool MuseApp::close()
     _visible.store(false);
     knob_service_detach(knobCallback, this);
     pwr_button_service_detach(pwrButtonCallback, this);
+    if (_ui) {
+        _ui->resetRotation();   /* leave the display unrotated for the next app */
+    }
     postAppHidden();
     destroyUi();
     return true;
@@ -596,6 +602,9 @@ bool MuseApp::pause()
     _visible.store(false);
     knob_service_detach(knobCallback, this);
     pwr_button_service_detach(pwrButtonCallback, this);
+    if (_ui) {
+        _ui->resetRotation();   /* leave the display unrotated for the next app */
+    }
     postAppHidden();
     if (_ui_timer) {
         lv_timer_pause(_ui_timer);
